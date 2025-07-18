@@ -34,6 +34,15 @@ Do this for all the experts you want to evaluate
 
 `python3 train_ensemble.py ./data/ensemble ./data/experts`
 
+`python train_main/train.py \
+    --model CBAMEnsemble \
+    --net_type ensemble \
+    --dataset_path /path/to/your/jacquard_dataset \
+    --n_folds 5 \
+    --n_trials_per_fold 10 \
+    --log_base_dir ./logs \
+    --out_dir ./output`
+
 ### Evaluating ensemble
 
 > usage: eval_ensemble.py [-h] [--start START] [--end END] [--iou IOU] dir net
