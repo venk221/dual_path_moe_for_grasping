@@ -1,0 +1,966 @@
+import argparse
+import os
+import sys
+import time
+import logging
+from datetime import datetime
+import optuna
+from optuna import Trial
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, Subset
+import torch.optim as optim
+import numpy as np
+from ori_giou.util import box_ops
+from scipy.ndimage import gaussian_filter
+import matplotlib.pyplot as plt
+from matplotlib.path import Path
+import numpy as np
+import gc
+import shutil
+from utils.dataset_processing import grasp
+from tqdm import tqdm
+from collections import defaultdict
+from sklearn.model_selection import KFold
+
+import wandb
+from torch.utils.tensorboard import SummaryWriter
+
+from Datasets.expert_out_alt_2 import ExpertOutDataset
+from Datasets.jacquard import JacquardDataset
+from Ensembles.FullyGenerative.model import FGENN
+from Ensembles.FullyGenerative.weighted_model import FGWENN
+from Ensembles.Unet.model_01 import UNetENN
+from Ensembles.Resnet34.model import GraspResnet34
+from Ensembles.Unet_pp.Unet_3Plus import UNet_3Plus
+from Ensembles.HiFormer.HiFormer import HiFormer
+from Ensembles.TransUnet.networks.vit_seg_modeling import VisionTransformer as Trans_Vit, CONFIGS
+
+from Experts.STAVSSMamba.unet.unet_stvit import UNet_STA_Mamba
+from Experts.STA_Unet.unet.unet_stvit import UNet_STA
+from Experts.Mamba.vmunet import VMUNet
+from Experts.GPNN.model import GatedPixelCNN
+from Experts.Generative.models.ggcnn import GGCNN
+from Experts.Residual.inference.models.grconvnet import GenerativeResnet
+
+from utils.common import save_loss_and_iou_histogram_plot
+from utils.dataset_processing import evaluation
+from eval_utils import convert_to_oriented_bbox, ensemble_evaluation, adjust_predicted_grasp, visualize_grasps, post_process_output
+
+logger = logging.getLogger()
+
+def setup_logging(args, curr_time):
+    """Sets up logging configuration."""
+    log_dir = f"./logs/current/{args.net_type}"
+    os.makedirs(log_dir, exist_ok=True)
+    log_filename = os.path.join(log_dir, f"train_{args.model}_{curr_time}.log")
+
+    # Clear existing handlers if any
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+
+    # File Handler
+    file_handler = logging.FileHandler(log_filename, mode='w')
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    # Stream Handler (Console)
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    logger.info("Logging configured.")
+
+
+def create_data_splits(dataset, train_split=0.9, seed=42, images_per_object=5, n_folds=5):
+    """
+    Splits dataset into a fixed test set and K-fold cross-validation splits for training data.
+    Ensures all images of an object stay together. Returns test indices and a list of (train, val) indices for each fold.
+    """
+    object_to_indices = defaultdict(list)
+
+    for dataset_idx in range(len(dataset)):
+        object_id = dataset_idx // images_per_object
+        object_to_indices[object_id].append(dataset_idx)
+
+    all_object_ids = list(object_to_indices.keys())
+
+    num_objects = len(all_object_ids)
+    test_size = int((1 - train_split) * num_objects)  # e.g., 10% for test
+    train_val_ids = all_object_ids[:-test_size]  # First 90% for train+val
+    test_ids = all_object_ids[-test_size:]  # Last 10% for test
+
+    test_indices = [i for oid in test_ids for i in object_to_indices[oid]]
+
+    # Create K-fold splits for train_val_ids
+    kfold = KFold(n_splits=n_folds, shuffle=True)  # No shuffle for consistency
+    fold_splits = []
+
+    for fold, (train_idx, val_idx) in enumerate(kfold.split(train_val_ids)):
+        fold_train_ids = [train_val_ids[i] for i in train_idx]
+        fold_val_ids = [train_val_ids[i] for i in val_idx]
+        
+        fold_train_indices = [i for oid in fold_train_ids for i in object_to_indices[oid]]
+        fold_val_indices = [i for oid in fold_val_ids for i in object_to_indices[oid]]
+        
+        fold_splits.append((fold_train_indices, fold_val_indices))
+
+    return test_indices, fold_splits
+
+
+
+
+def evaluate(net, data_loader, split_name="test", out_dir="./eval_outputs", visualize=False, device=torch.device('cuda')):
+    """Evaluate the model on the given dataset split using IoU, GIoU, and ensemble metrics."""
+    net.eval()
+    results = {
+        'correct': 0, 'failed': 0, 'loss': 0, 'iou_success_rate': 0.0,
+        'giou_results': {0.25: {'TP': 0, 'FP': 0, 'image_success': set()}},
+        'disagreements': {
+            'iou_pass_giou_fail': [], 'giou_pass_iou_fail': [],
+        }
+    }
+    total_samples = 0
+    vis_data = {}
+    iou_results = {}
+    giou_results = {}
+    all_ground_truths = []
+    all_predictions = []
+    giou_thresholds = [0.25]
+    batch_correct_idx = 0
+    batches_per_epoch = None
+
+    logger.info(f"Starting evaluation on {split_name} set")
+    os.makedirs(out_dir, exist_ok=True)
+    viz_dir = os.path.join(out_dir, f"{split_name}_visualizations")
+    viz_save_dir = os.path.join(viz_dir, "comparison_0.25")
+    if visualize:
+        os.makedirs(viz_save_dir, exist_ok=True)
+
+    try:
+        max_batches = batches_per_epoch if batches_per_epoch else len(data_loader)
+        with torch.no_grad():
+            for batch_idx, (x, y, didx, _, _) in enumerate(data_loader):
+                xc = x.to(device, non_blocking=True)
+                yc = [yy.to(device, non_blocking=True) for yy in y]
+                if isinstance(net, nn.DataParallel):
+                    lossd = net.module.compute_loss(xc, yc)
+                else:
+                    lossd = net.compute_loss(xc, yc)
+
+                results['loss'] += lossd['loss'].item()
+                q_img, ang_img, width_img = post_process_output(
+                    lossd['pred']['pos'], lossd['pred']['cos'],
+                    lossd['pred']['sin'], lossd['pred']['width']
+                )
+                batch_size = x.shape[0]
+                
+                for i in range(batch_size):
+                    img_id = didx[i].item()
+                    total_samples += 1
+
+                    # Prepare visualization data
+                    rgb_img = x[i, :3].permute(1, 2, 0).cpu().numpy()
+                    if rgb_img.min() < 0:
+                        rgb_img = ((rgb_img + 1) * 127.5).astype(np.uint8)
+                    elif rgb_img.max() <= 1.0:
+                        rgb_img = (rgb_img * 255).astype(np.uint8)
+                    else:
+                        rgb_img = rgb_img.astype(np.uint8)
+
+                    # Get ground truth grasps
+                    ground_truth = data_loader.dataset.dataset.get_grasps(img_id)
+                    gt_points_list = ground_truth if isinstance(ground_truth, list) else ground_truth.grasp_arr
+                    gt_boxes = []
+                    for gt_grasp in gt_points_list:
+                        if len(gt_grasp.points()) == 0:
+                            continue
+                        gt_box = convert_to_oriented_bbox(gt_grasp.points()[:, [1, 0]])
+                        all_ground_truths.append({'image_id': img_id, 'grasp': gt_box})
+                        gt_boxes.append(gt_box)
+
+                    # Detect grasps
+                    gs = grasp.detect_grasps(q_img[i], ang_img[i], width_img=width_img[i], no_grasps=2)
+                    if not gs:
+                        logger.info(f"No grasps found for image {img_id}")
+                        results['failed'] += 1
+                        iou_results[img_id] = {'success': False, 'max_gt_idx': None, 'max_iou_score': None}
+                        for th in giou_thresholds:
+                            results['giou_results'][th]['FP'] += 1
+                            if th == 0.25:
+                                giou_results[img_id] = {'is_tp': False, 'score': 0.0, 'max_gt_idx': None}
+                        break
+
+                    prediction_grs = []
+                    confidences = []
+                    for g in gs:
+                        grasp_points_xy = g.as_gr.points[:, [1, 0]]
+                        prediction_grs.append(grasp_points_xy)
+                        confidences.append(np.max(q_img[i])) 
+
+                    pred_boxes = [convert_to_oriented_bbox(grasp_xy) for grasp_xy in prediction_grs if grasp_xy.shape[0] > 0]
+                    for idx, pred_box in enumerate(pred_boxes):
+                        all_predictions.append({
+                            'confidence': confidences[idx],
+                            'image_id': img_id,
+                            'grasp': pred_box
+                        })
+
+                    if visualize:
+                        vis_data[img_id] = {'img': rgb_img, 'gt': gt_points_list, 'pred': gs}
+                    else:
+                        vis_data[img_id] = {'gt': gt_points_list, 'pred': gs}
+
+                    # IoU Evaluation
+                    s = evaluation.calculate_iou_match(
+                        q_img[i], ang_img[i], data_loader.dataset.dataset.get_grasps(img_id),
+                        no_grasps=2, iou=0.25
+                    )
+                    if s:
+                        results['correct'] += 1
+                    else:
+                        results['failed'] += 1
+        
+
+                    # GIoU Evaluation
+                    if gt_boxes:
+                        gt_boxes_tensor = torch.tensor(gt_boxes, dtype=torch.float32).to(device)
+                        
+                        max_giou = -float("inf")
+                        best_pred_box = None
+                        best_gt_box = None
+                        best_pred_idx = None
+
+                        for idx, pred_box in enumerate(pred_boxes):
+                            pred_box_tensor = torch.tensor([pred_box], dtype=torch.float32).to(device)
+                            giou_scores = box_ops.generalized_box_iou(
+                                box_ops.box_center_to_corners(gt_boxes_tensor),
+                                box_ops.box_center_to_corners(pred_box_tensor)
+                            )[:, 0]
+                            giou_val = giou_scores.max().item()
+                            giou_idx = giou_scores.argmax().item()
+
+                            if giou_val > max_giou:
+                                max_giou = giou_val
+                                best_pred_box = pred_box
+                                best_gt_box = gt_boxes[giou_idx]
+                                best_pred_idx = idx
+
+                        ensemble_results = ensemble_evaluation(best_gt_box, best_pred_box)
+
+                        for th in giou_thresholds:
+                            is_tp = (max_giou >= th) and ensemble_results['is_success']
+                            if th == 0.25:
+                                giou_results[img_id] = {
+                                    'is_tp': is_tp,
+                                    'score': max_giou,
+                                    'max_gt_idx': giou_idx,
+                                    'ensemble_results': ensemble_results
+                                }
+            
+                            if is_tp:
+                                results['giou_results'][th]['TP'] += 1
+                                results['giou_results'][th]['image_success'].add(img_id)
+                            else:
+                                results['giou_results'][th]['FP'] += 1
+                    else:
+                        for th in giou_thresholds:
+                            results['giou_results'][th]['FP'] += 1
+                            if th == 0.25:
+                                giou_results[img_id] = {'is_tp': False, 'score': 0.0, 'max_gt_idx': None}
+
+                if batch_idx % 50 == 0:
+                    logger.info(f'Evaluated {batch_idx * batch_size} / {len(data_loader) * batch_size}')
+
+                # Cleanup
+                batch_correct_idx += 1
+                del x, y, xc, yc, lossd
+                if 'gt_boxes_tensor' in locals():
+                    del gt_boxes_tensor
+                if 'pred_box_tensor' in locals():
+                    del pred_box_tensor
+                torch.cuda.empty_cache()
+                gc.collect()
+
+        # Compute final metrics
+        if total_samples > 0:
+            results['loss'] = results['loss'] / total_samples if total_samples > 0 else 0.0
+            results['iou_success_rate'] = results['correct'] / total_samples if total_samples > 0 else 0.0
+            for th in giou_thresholds:
+                tp = results['giou_results'][th]['TP']
+                fp = results['giou_results'][th]['FP']
+                success_rate = len(results['giou_results'][th]['image_success']) / total_samples if total_samples > 0 else 0.0
+                precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+                results['giou_results'][th] = {
+                    'AP': precision, 'Precision': precision, 'Success Rate': success_rate, 'TP': tp, 'FP': fp
+                }
+
+
+            # Log results
+            logger.info(f"{split_name.capitalize()} Set Results:")
+            logger.info(f"Total samples: {total_samples}")
+            logger.info(f"Correct predictions (IoU): {results['correct']}")
+            logger.info(f"Failed predictions (IoU): {results['failed']}")
+            logger.info(f"Average Loss: {results['loss']:.4f}")
+            logger.info(f"IoU Success Rate: {results['iou_success_rate']:.4f}")
+            for th in giou_thresholds:
+                logger.info(f"At GIoU={th}: AP={results['giou_results'][th]['AP']:.4f}, "
+                            f"Success Rate={results['giou_results'][th]['Success Rate']:.4f}, "
+                            f"TP={results['giou_results'][th]['TP']}, FP={results['giou_results'][th]['FP']}")
+
+            # Compute disagreement cases
+            # results['disagreements']['iou_pass_giou_fail'] = [
+            #     img_id for img_id in vis_data.keys()
+            #     if iou_results[img_id]['success'] and not giou_results[img_id]['is_tp']
+            # ]
+            # results['disagreements']['giou_pass_iou_fail'] = [
+            #     img_id for img_id in vis_data.keys()
+            #     if not iou_results[img_id]['success'] and giou_results[img_id]['is_tp']
+            # ]
+
+            # for case_type, case_ids in results['disagreements'].items():
+            #     logger.info(f"{case_type}: {len(case_ids)} cases: {case_ids}")
+            #     if visualize:
+            #         disagreement_dir = os.path.join(viz_dir, case_type)
+            #         os.makedirs(disagreement_dir, exist_ok=True)
+            #         for img_id in case_ids:
+            #             src = os.path.join(viz_save_dir, f"comparison_{img_id}.png")
+            #             dst = os.path.join(disagreement_dir, f"comparison_{img_id}.png")
+            #             if os.path.exists(src):
+            #                 shutil.copy(src, dst)
+
+            # Visualize if enabled
+            # if visualize and vis_data:
+            #     visualize_grasps(vis_data, giou_results, iou_results, 0, 0,
+            #                      viz_save_dir, data_loader.dataset.dataset.__class__.__name__)
+
+        else:
+            logger.warning(f"No samples evaluated in {split_name} set.")
+
+        # Cleanup
+        vis_data.clear()
+        iou_results.clear()
+        giou_results.clear()
+        all_ground_truths.clear()
+        all_predictions.clear()
+        gc.collect()
+
+    except Exception as e:
+        logger.error(f"Error during {split_name} evaluation: {str(e)}", exc_info=True)
+        results['iou_success_rate'] = 0.0
+        results['loss'] = float('inf')
+
+    return results
+
+
+def objective(trial: Trial, train_dataset, val_dataset, args, study_name, device):
+    """Optuna objective function for hyperparameter optimization with logging."""
+    logger.info(f"--- Starting Trial {trial.number} for study '{study_name}' ---")
+
+    # --- Initialize Logging ---
+    run_name = f"trial_{trial.number}_{args.model}"
+    tb_log_dir = os.path.join("logs", "tensorboard", study_name, run_name)
+    os.makedirs(tb_log_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=tb_log_dir)
+
+    wandb.init(
+        project="ensemble_learning", 
+        entity='vkapoor-wpi', 
+        group=study_name,
+        name=run_name,
+        config=trial.params, 
+        reinit=True, 
+        job_type="train",
+        # dir=os.path.join("logs", "wandb") # Optional: Set local wandb log directory
+    )
+
+    try:
+        # Suggest hyperparameters
+        learning_rate = trial.suggest_float("learning_rate", 1e-5, 1e-2, log=True) 
+        batch_size = trial.suggest_categorical("batch_size", [8, 16, 32]) 
+        # batch_size = trial.suggest_int("batch_size", 8, 32, step=8)
+        epochs = trial.suggest_int("epochs", 15, 35, step=5)
+
+        # Store hyperparams for logging & saving model name
+        hyperparams = {
+            "learning_rate" : learning_rate,
+            "batch_size" : batch_size,
+            "epochs" : epochs,
+            "model": args.model,
+            "net_type": args.net_type,
+            "trial_number": trial.number
+        }
+        # --- Log Hyperparameters ---
+        writer.add_hparams(
+            {k: v for k, v in hyperparams.items() if k not in ['model', 'net_type', 'trial_number']}, # Log only numeric/categorical hparams here
+            {'hparam/dummy_metric': 0} # TensorBoard requires a metric dict with add_hparams
+        )
+        wandb.config.update(hyperparams) # wandb already got them via init, but update ensures all are there
+        # --- End Log Hyperparameters ---
+
+        # Create data loaders
+        # Ensure subset indices are accessing the *original* dataset for get_grasps
+        if isinstance(train_dataset, Subset):
+            original_train_dataset = train_dataset.dataset
+        else:
+            original_train_dataset = train_dataset # Should not happen with current setup but good practice
+
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False, num_workers=16, pin_memory=True) 
+        val_loader = DataLoader(val_dataset, batch_size=4, shuffle=False, num_workers=4, pin_memory=True) 
+
+        logger.info(f"Trial {trial.number} parameters: {hyperparams}")
+
+        # Initialize model (using locals() or a dict for cleaner selection)
+        model_map = {
+            'FGENN': FGENN, 'FGWENN': FGWENN, 'UNetENN': UNetENN,
+            'GRCNN': GenerativeResnet, 'GPNN': GatedPixelCNN, 'GGCNN': GGCNN,
+            'HiFormer': HiFormer, 'UNet_3Plus': UNet_3Plus, 'TransUnet': Trans_Vit,
+            'UNet_STA_Mamba': UNet_STA_Mamba, 'UNet_STA': UNet_STA, 'VMUnet': VMUNet
+        }
+        model_class = model_map.get(args.model)
+
+        if not model_class:
+             raise ValueError(f"Unrecognized model {args.model}")
+
+
+        # Initialize model
+        if args.model == 'FGENN':
+            network = FGENN(train_loader.dataset.dataset[0][0].shape[0])
+        elif args.model == 'FGWENN':
+            network = FGWENN(4, (train_loader.dataset.dataset[0][0].shape[0] - 4) // 3)
+        elif args.model == 'UNetENN':
+            network = UNetENN(train_loader.dataset.dataset[0][0].shape[0])
+        elif args.model == 'GRCNN':
+            shape = train_loader.dataset.dataset[0][0].shape
+            network = GenerativeResnet(shape[0], (shape[1], shape[2]))
+        elif args.model == 'GPNN':
+            shape = train_loader.dataset.dataset[0][0].shape
+            network = GatedPixelCNN(in_channels=shape[0])
+        elif args.model == 'GGCNN':
+            network = GGCNN(input_channels=1) # Depth: input_channels=1   RGB: input_channels=3 
+        elif args.model == "HiFormer":
+            shape = train_loader.dataset.dataset[0][0].shape
+            print(f"HiFormer input shape: {shape}")
+            # network = HiFormer(shape[1], shape[0])
+            network = HiFormer(in_chans=shape[0]) # dont change the img_size, we account for it in the InConv()
+        elif args.model == 'UNet_3Plus':
+            shape = train_loader.dataset.dataset[0][0].shape
+            network = UNet_3Plus(in_channels=shape[0])
+        elif args.model == 'TransUnet':
+            config_vit = CONFIGS['R50-ViT-B_16']
+            config_vit.n_classes = 64
+            config_vit.n_skip = 3
+            config_vit.patches.grid = (14, 14)  # refer to the patches.grid in transUnet trainer
+            shape = train_loader.dataset.dataset[0][0].shape
+            network = Trans_Vit(config=config_vit, in_channels=shape[0])
+        elif args.model == "UNet_STA_Mamba":
+            network = UNet_STA_Mamba(train_loader.dataset.dataset[0][0].shape[0])
+        elif args.model == "UNet_STA":
+            network = UNet_STA(train_loader.dataset.dataset[0][0].shape[0])
+        elif args.model == "VMUnet":
+            network = VMUNet(input_channels=train_loader.dataset.dataset[0][0].shape[0])
+        else:
+            raise ValueError(f"Unrecognized model {args.model}")
+
+        logger.info(f"Initialized model: {type(network).__name__}")
+
+        if torch.cuda.device_count() > 1:
+            logger.info(f"Using {torch.cuda.device_count()} GPUs!")
+            network = nn.DataParallel(network)
+        network = network.to(device)
+
+        optimizer = optim.AdamW(network.parameters(), lr=learning_rate)
+        best_iou = -1.0 # Initialize to a value lower than possible IOU
+        best_model_path = None
+
+        # Track losses for plotting per trial
+        # No need for separate lists if logging per epoch
+        # total_loss, p_losses, width_losses, sin_losses, cos_losses, val_ious, val_losses = [], [], [], [], [], [], []
+
+        for epoch in range(epochs):
+            epoch_start_time = time.time()
+            # Training
+            network.train()
+            # Pass device to train function
+            train_results = train(epoch, network, train_loader, optimizer, device)
+            train_loss = train_results['loss']
+            train_losses_detailed = train_results['losses'] # Contains p_loss, width_loss etc.
+
+            # Validation
+            val_results = evaluate(network, val_loader, "validation", out_dir=args.out_dir, visualize=False, device=device)
+            val_iou = val_results['iou_success_rate']
+            val_loss = val_results['loss']
+            train_iou = train_results['iou_success_rate']
+            train_loss = train_results['loss']
+            epoch_duration = time.time() - epoch_start_time
+
+            # Log metrics
+            log_data = {
+                'Epoch': epoch,
+                'Train/Loss': train_loss,
+                'Train/IOU': train_iou,
+                'Validation/Loss': val_loss,
+                'Validation/IOU': val_iou,
+                'Epoch Time (s)': epoch_duration,
+                'Learning Rate': optimizer.param_groups[0]['lr'],
+            }
+            # Detailed training losses
+            for loss_name, loss_val in train_results['losses'].items():
+                log_data[f'Train/{loss_name}'] = loss_val
+            # GIoU for validation
+            for th in val_results['giou_results']:
+                log_data[f'Validation/GIoU_{th}_AP'] = val_results['giou_results'][th]['AP']
+                log_data[f'Validation/GIoU_{th}_SuccessRate'] = val_results['giou_results'][th]['Success Rate']
+            # Optionally log disagreement counts
+            for case_type, case_ids in val_results['disagreements'].items():
+                log_data[f'Validation/{case_type}_Count'] = len(case_ids)
+
+            wandb.log(log_data, step=epoch)
+
+            # TensorBoard logging
+            writer.add_scalar('Loss/Train', train_loss, epoch)
+            writer.add_scalar('Loss/Validation', val_loss, epoch)
+            writer.add_scalar('IOU/Train', train_iou, epoch)
+            writer.add_scalar('IOU/Validation', val_iou, epoch)
+            writer.add_scalar('Learning Rate', optimizer.param_groups[0]['lr'], epoch)
+            for loss_name, loss_val in train_results['losses'].items():
+                writer.add_scalar(f'Loss/Train_{loss_name}', loss_val, epoch)
+            for th in val_results['giou_results']:
+                writer.add_scalar(f'GIoU_{th}/AP', val_results['giou_results'][th]['AP'], epoch)
+                writer.add_scalar(f'GIoU_{th}/SuccessRate', val_results['giou_results'][th]['Success Rate'], epoch)
+            for th in train_results['giou_results']:
+                writer.add_scalar(f'Train_GIoU_{th}/AP', train_results['giou_results'][th]['AP'], epoch)
+                writer.add_scalar(f'Train_GIoU_{th}/SuccessRate', train_results['giou_results'][th]['Success Rate'], epoch)
+            # Optionally log disagreement counts
+            for case_type, case_ids in val_results['disagreements'].items():
+                writer.add_scalar(f'Disagreements/{case_type}_Count', len(case_ids), epoch)
+            # --- End Log Metrics ---
+
+            # Save best model based on validation IOU
+            if val_iou > best_iou:
+                best_iou = val_iou
+                if not os.path.exists(args.out_dir):
+                    os.makedirs(args.out_dir)
+                lr_str = f"{learning_rate:.1e}".replace('.', 'p')
+                model_filename = f'trial_{trial.number}_epoch_{epoch:02d}_iou_{val_iou:.4f}_lr_{lr_str}_bs_{batch_size}.pth'
+                best_model_path = os.path.join(args.out_dir, model_filename)
+                model_to_save = network.module if isinstance(network, nn.DataParallel) else network
+                torch.save(model_to_save, best_model_path)
+                logger.info(f"Epoch {epoch}: New best model saved with IOU: {val_iou:.4f} to {best_model_path}")
+
+                # Update wandb summary
+                wandb.summary['best_val_iou'] = best_iou
+                wandb.summary['best_val_loss'] = val_loss
+                wandb.summary['best_model_path'] = best_model_path
+                for th in val_results['giou_results']:
+                    wandb.summary[f'best_val_giou_{th}_AP'] = val_results['giou_results'][th]['AP']
+                    wandb.summary[f'best_val_giou_{th}_SuccessRate'] = val_results['giou_results'][th]['Success Rate']
+
+                # --- Wandb: Save best model artifact (optional but recommended) ---
+                # artifact = wandb.Artifact(f'{study_name}-best_model-trial_{trial.number}', type='model')
+                # artifact.add_file(best_model_path)
+                # wandb.log_artifact(artifact, aliases=['best', f'trial_{trial.number}'])
+                # --- End Wandb Save ---
+
+            # Optuna Pruning / Reporting
+            trial.report(val_iou, epoch)
+            # if trial.should_prune():
+            #     logger.warning(f"Trial {trial.number} pruned at epoch {epoch}.")
+            #     wandb.summary['state'] = 'pruned'
+            #     wandb.summary['pruned_epoch'] = epoch
+            #     raise optuna.exceptions.TrialPruned()
+
+        # Trial finished successfully (no pruning)
+        logger.info(f"Trial {trial.number} finished. Best Val IOU: {best_iou:.4f}")
+
+        # Save final loss plot for this trial (optional, as logs are in wandb/tb)
+        # Consider removing if relying solely on wandb/tb plots
+        # save_loss_and_iou_histogram_plot(...) # Needs updated lists if kept
+
+        # --- Log final trial results ---
+        writer.add_hparams(
+            {k: v for k, v in hyperparams.items() if k not in ['model', 'net_type', 'trial_number']},
+            {'hparam/best_val_iou': best_iou, 'hparam/final_val_loss': val_loss} # Log final metrics with hparams
+        )
+        wandb.summary['best_val_iou'] = best_iou
+        wandb.summary['final_val_loss'] = val_loss # Log last epoch's val loss
+        wandb.summary['final_train_loss'] = train_loss # Log last epoch's train loss
+        wandb.summary['state'] = 'completed'
+        if best_model_path:
+            wandb.summary['best_model_path'] = best_model_path
+        # --- End Log final trial results ---
+
+        # Return best IOU achieved in this trial for Optuna study optimization
+        # Also return path and hyperparams for potential later use (like testing best overall model)
+        return best_iou #, best_model_path, hyperparams
+
+    # except optuna.exceptions.TrialPruned as e:
+    #     # Ensure this exception is re-raised so Optuna handles pruning correctly
+    #     raise e
+    except Exception as e:
+        logger.error(f"Error during trial {trial.number} execution: {str(e)}", exc_info=True)
+        # --- Log Error ---
+        wandb.summary['state'] = 'failed'
+        wandb.summary['error_message'] = str(e)
+        # --- End Log Error ---
+        # Optuna needs a value even on failure, return a very bad one
+        return -1.0, None, hyperparams # Or raise the exception if Optuna handles it
+    finally:
+        # --- Finalize Logging ---
+        logger.info(f"--- Finalizing Trial {trial.number} ---")
+        writer.close()
+        wandb.finish()
+        # --- End Finalize Logging ---
+
+def train(epoch, net, train_data, optimizer, device, batches_per_epoch=None):
+    """Training function for a single epoch."""
+    results = {
+        'loss': 0,
+        'losses': {},
+        'iou_success_rate': 0.0,
+        'correct': 0,
+        'failed': 0,
+        'total_samples': 0,
+        'giou_results': {0.25: {'TP': 0, 'FP': 0, 'image_success': set()}},  # Add GIoU results
+    }
+    net.train()
+    batch_idx = 0
+    total_loss_accum = 0.0
+    correct = 0
+    failed = 0
+    total_samples = 0
+    giou_thresholds = [0.25]
+
+    max_batches = batches_per_epoch if batches_per_epoch else len(train_data)
+
+    start_time = time.time()
+    for batch_id, (x, y, didx, _, _) in enumerate(train_data):
+        if batches_per_epoch and batch_idx >= batches_per_epoch:
+            break
+
+        xc = x.to(device, non_blocking=True)
+        yc = [yy.to(device, non_blocking=True) for yy in y]
+        
+        optimizer.zero_grad()
+        if isinstance(net, nn.DataParallel):
+            lossd = net.module.compute_loss(xc, yc)
+        else:
+            lossd = net.compute_loss(xc, yc)
+
+        loss = lossd['loss']
+
+        if not torch.isfinite(loss):
+            logger.error(f"Epoch {epoch}, Batch {batch_id}: Non-finite loss detected: {loss.item()}. Skipping backward pass.")
+            continue
+
+        loss.backward()
+        optimizer.step()
+
+        current_loss = loss.item()
+        total_loss_accum += current_loss
+
+        results['loss'] += lossd['loss'].item()
+
+        # Process predictions for IoU and GIoU
+        q_img, ang_img, width_img = post_process_output(
+            lossd['pred']['pos'], lossd['pred']['cos'],
+            lossd['pred']['sin'], lossd['pred']['width']
+        )
+        batch_size = x.shape[0]
+        for i in range(batch_size):
+            img_id = didx[i].item()
+            total_samples += 1
+
+            # IoU Evaluation
+            s = evaluation.calculate_iou_match(
+                q_img[i], ang_img[i], train_data.dataset.dataset.get_grasps(img_id),
+                no_grasps=2, iou=0.25
+            )
+            if s:
+                correct += 1
+            else:
+                failed += 1
+
+            # GIoU Evaluation
+            gs = grasp.detect_grasps(q_img[i], ang_img[i], width_img=width_img[i], no_grasps=2)
+            if not gs:
+                for th in giou_thresholds:
+                    results['giou_results'][th]['FP'] += 1
+                continue
+            
+            prediction_grs = []
+            for gr in gs:
+                grasp_points_xy = gr.as_gr.points[:, [1, 0]]
+                prediction_grs.append(grasp_points_xy)
+            
+            pred_boxes = [convert_to_oriented_bbox(grasp_xy) for grasp_xy in prediction_grs if grasp_xy.shape[0] > 0]
+
+            # Get ground truth
+            ground_truth = train_data.dataset.dataset.get_grasps(img_id)
+            gt_points_list = ground_truth if isinstance(ground_truth, list) else ground_truth.grasp_arr
+            gt_boxes = [convert_to_oriented_bbox(gt_grasp.points()[:, [1, 0]]) for gt_grasp in gt_points_list if len(gt_grasp.points()) > 0]
+
+            if gt_boxes:
+                gt_boxes_tensor = torch.tensor(gt_boxes, dtype=torch.float32).to(device)
+                
+                max_giou = -float("inf")
+                best_pred_box = None
+                best_gt_box = None
+
+                for pred_box in pred_boxes:
+                    pred_box_tensor = torch.tensor([pred_box], dtype=torch.float32).to(device)
+
+                    giou_scores = box_ops.generalized_box_iou(
+                        box_ops.box_center_to_corners(gt_boxes_tensor),
+                        box_ops.box_center_to_corners(pred_box_tensor)
+                    )[:, 0]
+
+                    giou_val = giou_scores.max().item()
+                    giou_idx = giou_scores.argmax().item()
+
+                    if giou_val > max_giou:
+                        max_giou = giou_val
+                        best_pred_box = pred_box
+                        best_gt_box = gt_boxes[giou_idx]
+
+                ensemble_results = ensemble_evaluation(best_gt_box, best_pred_box)
+                
+
+                for th in giou_thresholds:
+                    is_tp = (max_giou >= th) and ensemble_results['is_success']
+                    if is_tp:
+                        results['giou_results'][th]['TP'] += 1
+                        results['giou_results'][th]['image_success'].add(img_id)
+                    else:
+                        results['giou_results'][th]['FP'] += 1
+            else:
+                for th in giou_thresholds:
+                    results['giou_results'][th]['FP'] += 1
+
+        if batch_id % 50 == 0:
+            logger.info(f'Epoch: {epoch}, Batch: {batch_id}/{max_batches}, Loss: {current_loss:.6f}, '
+                       f'Correct (IoU): {correct}, Failed (IoU): {failed}, '
+                       f'IoU Success Rate: {correct / total_samples if total_samples > 0 else 0:.4f}')
+
+    end_time = time.time()
+    logger.info(f"Epoch {epoch} Training Phase Duration: {end_time - start_time:.2f}s")
+
+    if batch_idx > 0: 
+        results['loss'] = results['loss'] / total_samples if total_samples > 0 else 0.0
+        results['iou_success_rate'] = correct / total_samples if total_samples > 0 else 0.0
+        results['correct'] = correct
+        results['failed'] = failed
+        results['total_samples'] = total_samples
+
+        # Compute final GIoU metrics
+        for th in giou_thresholds:
+            tp = results['giou_results'][th]['TP']
+            fp = results['giou_results'][th]['FP']
+            success_rate = len(results['giou_results'][th]['image_success']) / total_samples if total_samples > 0 else 0.0
+            precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            results['giou_results'][th] = {
+                'AP': precision, 'Precision': precision, 'Success Rate': success_rate, 'TP': tp, 'FP': fp
+            }
+    else:
+        logger.warning(f"Epoch {epoch}: No batches were successfully processed in training.")
+        results['loss'] = 0.0
+        results['iou_success_rate'] = 0.0
+        for th in giou_thresholds:
+            results['giou_results'][th] = {'AP': 0.0, 'Precision': 0.0, 'Success Rate': 0.0, 'TP': 0, 'FP': 0}
+
+    logger.info(f"Epoch {epoch} Training Results: Loss: {results['loss']:.4f}, "
+                f"Correct (IoU): {correct}, Failed (IoU): {failed}, "
+                f"IoU Success Rate: {results['iou_success_rate']:.4f}")
+    for th in giou_thresholds:
+        logger.info(f"Train - At GIoU={th}: AP={results['giou_results'][th]['AP']:.4f}, "
+                    f"Success Rate={results['giou_results'][th]['Success Rate']:.4f}, "
+                    f"TP={results['giou_results'][th]['TP']}, FP={results['giou_results'][th]['FP']}")
+
+    return results
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="Train Grasping Models with Optuna and Logging")
+    parser.add_argument('--out-dir', type=str, default='./trained_models', help='Output directory for trained models')
+    parser.add_argument('--dataset-path', type=str, required=True, help='Path to dataset')
+    parser.add_argument('--model', type=str, default='HiFormer', help='Model architecture name')
+    parser.add_argument('--n-trials', type=int, default=5, help='Number of Optuna trials')
+    parser.add_argument('--net-type', type=str, default='ensemble', choices=['ensemble', 'expert'], help='Type of network (ensemble/expert)')
+    parser.add_argument('--visualize', action='store_true', help='Enable visualization of evaluation results')
+    # Add dataset start/end if needed by ExpertOutDataset
+    # parser.add_argument('--start', type=float, default=0.0, help='Start fraction of dataset')
+    # parser.add_argument('--end', type=float, default=1.0, help='End fraction of dataset')
+    parser.add_argument('--seed', type=int, default=42, help='Random seed for data splitting')
+    args = parser.parse_args()
+
+    curr_time = datetime.now().strftime("%Y%m%d_%H%M%S")
+    setup_logging(args, curr_time) # Setup logging first
+
+    # Make output directory if it doesn't exist
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    logger.info(f'Running on device: {device}')
+    logger.info(f'Using Model: {args.model}')
+    logger.info(f'Network Type: {args.net_type}')
+    logger.info(f'Number of Optuna Trials: {args.n_trials}')
+    logger.info(f'Output Directory: {args.out_dir}')
+    logger.info(f'Dataset Path: {args.dataset_path}')
+
+    # Load the full dataset
+    logger.info("Loading dataset...")
+    try:
+        # Adjust dataset loading based on net_type logic
+        if args.net_type == 'ensemble':
+             # Assuming ExpertOutDataset default loads all experts for ensemble input
+             full_dataset = ExpertOutDataset(args.dataset_path) # Add start/end if needed
+        elif args.net_type == 'expert':
+             # Assuming ExpertOutDataset with empty list loads only base data for expert training
+            #  full_dataset = ExpertOutDataset(args.dataset_path, experts=[]) # Add start/end if needed
+            full_dataset = JacquardDataset(args.dataset_path) 
+        else:
+            # This case should not be reached due to choices in argparse
+            logger.error(f"Invalid network type '{args.net_type}'. Exiting.")
+            sys.exit(1)
+        logger.info(f"Dataset loaded successfully. Total samples: {len(full_dataset)}")
+    except Exception as e:
+        logger.error(f"Failed to load dataset from {args.dataset_path}: {e}", exc_info=True)
+        sys.exit(1)
+
+
+    # Create 80-10-10 splits
+    logger.info("Creating data splits...")
+    test_indices, fold_splits = create_data_splits(full_dataset, 0.9, seed=args.seed, images_per_object=5)
+
+    # Create dataset subsets
+    test_dataset = Subset(full_dataset, test_indices)
+    logger.info(f"Dataset splits created: Test: {len(test_dataset)}")
+
+    # Create and run Optuna study
+    # Use model name and timestamp for a unique study name
+    study_name = f"{args.model}_{args.net_type}_{curr_time}"
+    study = optuna.create_study(
+        study_name=study_name,
+        direction="maximize"
+    )
+
+    logger.info(f"Starting Optuna study: {study_name} for {args.n_trials} trials...")
+
+    # Keep track of the best trial results across the whole study
+    overall_best_iou = -1.0
+    overall_best_model_path = None
+    overall_best_hyperparams = None
+    overall_best_trial_number = -1
+    for fold_id, (train_idx, val_idx) in enumerate(fold_splits, start=1):
+        logger.info(f"\n────────  Fold {fold_id}/{len(fold_splits)}  ────────")
+        logger.info(f"Validation indices: {len(val_idx)}, Training indices: {len(train_idx)}")
+        train_dataset = Subset(full_dataset, train_idx)
+        val_dataset   = Subset(full_dataset, val_idx)
+        # Wrap the objective call to pass necessary arguments
+        objective_func = lambda trial: objective(trial, train_dataset, val_dataset, args, study_name, device)
+
+        try:
+            study.optimize(objective_func, n_trials=args.n_trials, timeout=None) # Set timeout in seconds if needed
+
+            # After study completion, retrieve best trial results from Optuna study object
+            if study.best_trial:
+                overall_best_trial_number = study.best_trial.number
+                overall_best_iou = study.best_trial.value # This is the value returned by objective (best_iou)
+                overall_best_hyperparams = study.best_trial.params # Optuna stores the suggested params
+
+                # Finding the corresponding model path requires linking trial results back.
+                # We need the `user_attrs` or similar if we stored the path there,
+                # or retrieve it from the logging messages / file system if named consistently.
+                # Let's try to reconstruct the best model path based on the best trial's info
+                # This assumes the naming convention in `objective` is consistent.
+                best_lr_str = f"{overall_best_hyperparams['learning_rate']:.1e}".replace('.', 'p')
+                best_bs = overall_best_hyperparams['batch_size']
+                # We don't know the exact epoch it was saved, but can search based on trial number pattern
+                potential_path_pattern = os.path.join(args.out_dir, f'trial_{overall_best_trial_number}_epoch_*_iou_{overall_best_iou:.4f}_lr_{best_lr_str}_bs_{best_bs}.pth')
+
+                import glob
+                matching_files = glob.glob(potential_path_pattern)
+                if matching_files:
+                    # Sort by epoch number (extracted from filename) if multiple matches, take the latest epoch
+                    def get_epoch_from_path(path):
+                        try:
+                            return int(path.split('_epoch_')[1].split('_')[0])
+                        except: return -1
+                    matching_files.sort(key=get_epoch_from_path, reverse=True)
+                    overall_best_model_path = matching_files[0] # Take the one with highest epoch if multiple matches
+                    logger.info(f"Found potential best model path via pattern: {overall_best_model_path}")
+                else:
+                    logger.warning(f"Could not automatically find the best model path for trial {overall_best_trial_number} using pattern: {potential_path_pattern}. Manual check needed.")
+                    # As a fallback, maybe log the path during the trial using trial.set_user_attr("best_model_path", best_model_path)
+                    # Then retrieve it: overall_best_model_path = study.best_trial.user_attrs.get("best_model_path")
+
+
+                logger.info("\n--- Optuna Study Finished ---")
+                logger.info(f"Best Trial Number: {overall_best_trial_number}")
+                logger.info(f"Best Validation IOU: {overall_best_iou:.4f}")
+                logger.info(f"Best Hyperparameters: {overall_best_hyperparams}")
+                logger.info(f"Best Model Path (estimated): {overall_best_model_path}")
+
+                # --- Log overall best results to WandB ---
+                # Create a final summary run or add to the last run? Easier to just log to console/file here.
+                # You could potentially create a final wandb run summarizing the study.
+                # --- End log overall results ---
+
+            else:
+                logger.warning("Optuna study finished, but no best trial was found (possibly no trials completed successfully).")
+
+        except Exception as e:
+            logger.error(f"An error occurred during the Optuna study: {e}", exc_info=True)
+
+
+    # --- Final Evaluation on Test Set using the Overall Best Model ---
+    if overall_best_model_path and os.path.exists(overall_best_model_path) and overall_best_hyperparams:
+        logger.info("\n--- Evaluating Best Model from Study on Test Set ---")
+        try:
+            # Load best model
+            # Ensure map_location handles CPU vs GPU loading if necessary
+            best_model = torch.load(overall_best_model_path, map_location=device)
+            # If state_dict was saved:
+            # model_class = ... # Re-instantiate model using best hyperparams if needed
+            # best_model = model_class(...)
+            # best_model.load_state_dict(torch.load(overall_best_model_path, map_location=device))
+
+            if isinstance(best_model, nn.Module): # Check if it's a model object
+                if torch.cuda.device_count() > 1 and not isinstance(best_model, nn.DataParallel):
+                    logger.info("Applying DataParallel to the loaded best model for evaluation.")
+                    best_model = nn.DataParallel(best_model)
+                best_model = best_model.to(device)
+
+                # Create test loader (use best batch size? typically 1 for evaluation consistency)
+                test_loader = DataLoader(test_dataset, batch_size=4, shuffle=False, num_workers=4, pin_memory=True)
+                logger.info(f"Test loader created with Batch Size: 4")
+
+                # Evaluate on test set
+                test_results = evaluate(best_model, test_loader, "test")
+                final_iou = test_results['iou']
+                final_test_loss = test_results['loss']
+
+                logger.info(f"\nFinal Test Set Results:")
+                logger.info(f"  IOU: {final_iou:.4f}")
+                logger.info(f"  Loss: {final_test_loss:.4f}")
+                logger.info(f"  Correct: {test_results['correct']}")
+                logger.info(f"  Failed: {test_results['failed']}")
+
+                # --- Log Test Results (Optional: Could log to a final wandb summary run) ---
+                # E.g., wandb.init(project=..., name=f"{study_name}-final-test", ...)
+                # wandb.log({"Test/IOU": final_iou, "Test/Loss": final_test_loss})
+                # wandb.finish()
+                # --- End Log Test ---
+
+            else:
+                logger.error("Loaded best model path does not contain a valid PyTorch module.")
+
+        except Exception as e:
+            logger.error(f"Failed to load or evaluate the best model from {overall_best_model_path}: {e}", exc_info=True)
+    else:
+        logger.warning("\nSkipping final test set evaluation: No best model path found or best model file doesn't exist.")
+
+    logger.info("--- Script Finished ---")

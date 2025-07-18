@@ -1,0 +1,27 @@
+Created expert dataset of size 1770
+Evaluating accuracy and diversity of the following experts: ['GGCNND_Cornell', 'GGCNND_Jacquard', 'GRCNN_Cornell', 'GRCNN_Jacquard']
+GGCNND_Cornell accuracy at 0.25 IoU: 0.7062146892655368
+GGCNND_Jacquard accuracy at 0.25 IoU: 0.607909604519774
+GRCNN_Cornell accuracy at 0.25 IoU: 0.6491525423728813
+GRCNN_Jacquard accuracy at 0.25 IoU: 0.6135593220338983
+Calculating pairwise diversity metrics for experts GGCNND_Cornell and GGCNND_Jacquard
+Diversity among GGCNND_Cornell and GGCNND_Jacquard:
+{'a': 0.48757062146892655, 'b': 0.12033898305084746, 'c': 0.21864406779661016, 'd': 0.17344632768361581, 'Q': 0.5254021625231741, 'Corr': 0.26196550962847254, 'D': 0.3389830508474576, 'DF': 0.17344632768361581}
+Calculating pairwise diversity metrics for experts GGCNND_Cornell and GRCNN_Cornell
+Diversity among GGCNND_Cornell and GRCNN_Cornell:
+{'a': 0.5129943502824859, 'b': 0.13615819209039548, 'c': 0.19322033898305085, 'd': 0.1576271186440678, 'Q': 0.509033399453171, 'Corr': 0.2509602749055587, 'D': 0.32937853107344633, 'DF': 0.1576271186440678}
+Calculating pairwise diversity metrics for experts GGCNND_Cornell and GRCNN_Jacquard
+Diversity among GGCNND_Cornell and GRCNN_Jacquard:
+{'a': 0.48361581920903957, 'b': 0.12994350282485875, 'c': 0.22259887005649717, 'd': 0.1638418079096045, 'Q': 0.46514784866906683, 'Corr': 0.22683584381884567, 'D': 0.3525423728813559, 'DF': 0.1638418079096045}
+Calculating pairwise diversity metrics for experts GGCNND_Jacquard and GRCNN_Cornell
+Diversity among GGCNND_Jacquard and GRCNN_Cornell:
+{'a': 0.3847457627118644, 'b': 0.26440677966101694, 'c': 0.2231638418079096, 'd': 0.12768361581920903, 'Q': -0.09137280600768673, 'Corr': -0.0424057836149936, 'D': 0.48757062146892655, 'DF': 0.12768361581920903}
+Calculating pairwise diversity metrics for experts GGCNND_Jacquard and GRCNN_Jacquard
+Diversity among GGCNND_Jacquard and GRCNN_Jacquard:
+{'a': 0.5016949152542373, 'b': 0.11186440677966102, 'c': 0.10621468926553672, 'd': 0.280225988700565, 'Q': 0.844144098879566, 'Corr': 0.5413991120542705, 'D': 0.21807909604519773, 'DF': 0.280225988700565}
+Calculating pairwise diversity metrics for experts GRCNN_Cornell and GRCNN_Jacquard
+Diversity among GRCNN_Cornell and GRCNN_Jacquard:
+{'a': 0.3655367231638418, 'b': 0.2480225988700565, 'c': 0.28361581920903955, 'd': 0.10282485875706214, 'Q': -0.30350277406456666, 'Corr': -0.14096138569122957, 'D': 0.5316384180790961, 'DF': 0.10282485875706214}
+Entropy: 0.1840677966101663
+Classifier proportions: [ 98. 249. 445. 490. 488.]
+Difficulty: 24258.8

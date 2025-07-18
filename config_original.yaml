@@ -1,0 +1,75 @@
+experts:
+  - name: GGCNND_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_weights/cornell/depth/ggcnn_epoch_23_cornell
+    rgb: false
+    dep: true
+  - name: GGCNND_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_weights/jacquard/depth/epoch_34_iou_0.89
+    rgb: false
+    dep: true
+  - name: GGCNNRGB_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_weights/cornell/color/epoch_37_iou_0.80
+    rgb: true
+    dep: false
+  - name: GGCNNRGB_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_weights/jacquard/color/epoch_41_iou_0.82
+    rgb: true
+    dep: false
+  - name: GRCNN_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Residual/trained-models/cornell-randsplit-rgbd-grconvnet3-drop1-ch16/epoch_30_iou_0.97
+    rgb: true
+    dep: true
+  - name: GRCNN_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Residual/trained-models/jacquard-rgbd-grconvnet3-drop0-ch32/epoch_48_iou_0.93
+    rgb: true
+    dep: true
+  - name: GPNN_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/GPNN/pretrained_models/cornell/epoch_40_iou_0.76
+    rgb: true
+    dep: true
+  - name: GPNN_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/GPNN/pretrained_models/jacquard/epoch_48_iou_0.75
+    rgb: true
+    dep: true
+  - name: HiFormer_expert
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/loggs/output_dir/HiFormer_expert_v8/trial_0_epoch_01_iou_0.9518_lr_1p1e-04_bs_32.pth
+    # dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Ensembles/HiFormer/expert/trial_12_epoch_11_iou_0.9548_lr_2p3e-04_bs_8.pth
+    # dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Ensembles/HiFormer/expert/trial_0_epoch_09_iou_0.9607_lr_1p6e-05_bs_16.pth
+    rgb: true
+    dep: true
+  - name: HiFormer_ensemble
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/loggs/output_dir/HiFormer_ensemble_v8/trial_0_epoch_11_iou_0.9565_lr_2p6e-04_bs_16.pth
+    # dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Ensembles/HiFormer/ensemble/trial_11_epoch_29_iou_0.9718_lr_1p7e-04_bs_16_ensemble.pth
+    rgb: true
+    dep: true
+
+# Used to know where they are and what python files load their data to convert into appropriate common format
+datasets:
+    # Name of the database, here called Cornell
+  - name: Cornell
+    dir: /home/vmullur/ensemble_learning/Ensemble_Learning/dataset_dir/CornellGraspDataset
+    py: Datasets.cornell
+    # The directory where the data on disk exists
+    # dir: /data/Cornell
+    
+    # The python file which contains the Database class that can load the database on disk
+    
+  - name: Jacquard
+    dir: /home/vmullur/ensemble_learning/Ensemble_Learning/dataset_dir/JacquardDataset
+    py: Datasets.jacquard
+    # The combined dataset here is not downloaded, but produced by running the convert.py script
+  - name: Combined
+    dir: /home/vmullur/ensemble_learning/Ensemble_Learning/dataset_dir
+    py: Datasets.combined_alt_2
+  # - name: GraspNet
+  #   dir: /data/GraspNet/dataset
+  #   py: Datasets.graspnet
+  - name: Ensemble
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/data/new/non_aug_experts_jacquard_new_new_jacq_v8
+    py: Datasets.expert_out_alt_2
+
+ensembles:
+  - name: Averaging
+    cmd: python3 Ensembles/Averaging/eval_ensemble.py --dataset-path {} --start {} --end {}
+  - name: Median
+    cmd: python3 Ensembles/Median/median_ensemble.py --dataset-path {} --start {} --end {}

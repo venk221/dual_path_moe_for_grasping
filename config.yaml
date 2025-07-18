@@ -1,0 +1,62 @@
+experts:
+  - name: GGCNND_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_models/cornell/GGCNND_Cornell.pth
+    rgb: false
+    dep: true
+  - name: GGCNND_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_models/jacquard/GGCNND_Jacquard.pth
+    rgb: false
+    dep: true
+  - name: GGCNNRGB_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_models/cornell/GGCNNRGB_Cornell.pth
+    rgb: true
+    dep: false
+  - name: GGCNNRGB_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Generative/pretrained_models/jacquard/GGCNNRGB_Jacquard.pth
+    rgb: true
+    dep: false
+  - name: GRCNN_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Residual/pretrained_models/cornell/GRCNN_Cornell.pth
+    rgb: true
+    dep: true
+  - name: GRCNN_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/Residual/pretrained_models/jacquard/GRCNN_Jacquard.pth
+    rgb: true
+    dep: true
+  - name: GPNN_Cornell
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/GPNN/pretrained_models/cornell/GPNN_Cornell.pth
+    # dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/GPNN/pretrained_models/cornell/epoch_40_iou_0.76
+    rgb: true
+    dep: true
+  - name: GPNN_Jacquard
+    dir: /home/vmullur/enlearning/mer_lab/ros_ws/src/projects/ensemble_learning/Experts/GPNN/pretrained_models/jacquard/GPNN_Jacquard.pth
+    rgb: true
+    dep: true
+
+# Used to know where they are and what python files load their data to convert into appropriate common format
+datasets:
+    # Name of the database, here called Cornell
+  - name: Cornell
+    dir: /home/vmullur/ensemble_learning/Ensemble_Learning/dataset_dir/CornellGraspDataset
+    py: Datasets.cornell
+    # The directory where the data on disk exists
+    # dir: /data/Cornell
+    
+    # The python file which contains the Database class that can load the database on disk
+    
+  - name: Jacquard
+    dir: /home/vmullur/ensemble_learning/Ensemble_Learning/dataset_dir/JacquardDataset
+    py: Datasets.jacquard
+    # The combined dataset here is not downloaded, but produced by running the convert.py script
+  - name: Combined
+    dir: /home/vmullur/ensemble_learning/Ensemble_Learning/div_dataset
+    py: Datasets.combined_alt_2
+  # - name: GraspNet
+  #   dir: /data/GraspNet/dataset
+  #   py: Datasets.graspnet
+
+ensembles:
+  - name: Averaging
+    cmd: python3 Ensembles/Averaging/eval_ensemble.py --dataset-path {} --start {} --end {}
+  - name: Median
+    cmd: python3 Ensembles/Median/median_ensemble.py --dataset-path {} --start {} --end {}
