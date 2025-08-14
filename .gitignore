@@ -4,9 +4,14 @@ __pycache__/
 weights/
 ensemble_model_weights/
 logs/
+run_logs/
+out_dirs/
 evaluation_logs_output/
 *.log
 *.csv
+*.pth
+*.pt
+*.ckpt
 *.h5
 *.onnx
 *.ipynb_checkpoints
@@ -22,3 +27,5 @@ venv_*/
 .venv_*/
 *.env
 *.ini
+*.yaml
+*.log
