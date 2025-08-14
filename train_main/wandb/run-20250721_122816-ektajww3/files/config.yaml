@@ -1,0 +1,59 @@
+_wandb:
+    value:
+        cli_version: 0.19.9
+        m: []
+        python_version: 3.10.16
+        t:
+            "1":
+                - 1
+                - 5
+                - 35
+                - 41
+                - 49
+                - 53
+                - 55
+                - 63
+            "2":
+                - 1
+                - 5
+                - 35
+                - 41
+                - 49
+                - 53
+                - 55
+                - 63
+            "3":
+                - 2
+                - 13
+                - 15
+                - 16
+                - 23
+                - 55
+                - 62
+            "4": 3.10.16
+            "5": 0.19.9
+            "8":
+                - 5
+            "10":
+                - 19
+                - 20
+            "12": 0.19.9
+            "13": linux-x86_64
+base_lr:
+    value: 0.000157608773129227
+batch_size:
+    value: 16
+epochs:
+    value: 45
+k_percent_oracle:
+    value: 0.08409589393608202
+lambda_balance:
+    value: 0.008349391333606538
+lambda_consistency:
+    value: 0.010845257542065535
+lambda_router:
+    value: 0.11076781825703641
+router_hidden_dim:
+    value: 96
+unified_channels:
+    value: 64

@@ -1,5 +1,6 @@
 # File: config.py
 import argparse
+from email import parser
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -15,6 +16,17 @@ def parse_args():
     parser.add_argument('--grcnn-weights', type=str, default=None)
     parser.add_argument('--gpnn-weights', type=str, default=None)
 
+    parser.add_argument('--pretrained-ensemble', type=str, default=None,
+                        help='Path to a pretrained ENSEMBLE .pth (state_dict or checkpoint). If set, training is skipped.')
+    parser.add_argument('--auto-resume', action='store_true',
+                    help='If a latest checkpoint exists for this trial/fold, resume from it.')
+    parser.add_argument('--resume-path', type=str, default=None,
+                    help='Manually provide a checkpoint .pth to resume from (overrides auto).')
+    parser.add_argument('--unified-channels', type=int, default=None,
+                    help='Projection/out channels used inside the ensemble (e.g., 48 or 64).')
+    parser.add_argument('--router-hidden-dim', type=int, default=None,
+                        help='Hidden channels for router blocks (e.g., 96 or 192).')
+    
     # Model / run
     parser.add_argument('--model', type=str, default='CBAMEnsemble')
     parser.add_argument('--net-type', type=str, choices=['ensemble','expert'], default='ensemble')

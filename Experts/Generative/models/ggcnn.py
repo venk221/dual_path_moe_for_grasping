@@ -13,6 +13,7 @@ class GGCNN(nn.Module):
     """
     def __init__(self, input_channels=1):
         super().__init__()
+        self.input_channels = input_channels
         self.conv1 = nn.Conv2d(input_channels, filter_sizes[0], kernel_sizes[0], stride=strides[0], padding=3)
         self.conv2 = nn.Conv2d(filter_sizes[0], filter_sizes[1], kernel_sizes[1], stride=strides[1], padding=2)
         self.conv3 = nn.Conv2d(filter_sizes[1], filter_sizes[2], kernel_sizes[2], stride=strides[2], padding=1)
@@ -25,13 +26,14 @@ class GGCNN(nn.Module):
         self.sin_output = nn.Conv2d(filter_sizes[5], 1, kernel_size=2)
         self.width_output = nn.Conv2d(filter_sizes[5], 1, kernel_size=2)
 
-        self.input_channels = input_channels
 
         for m in self.modules():
             if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
                 nn.init.xavier_uniform_(m.weight, gain=1)
 
     def forward(self, x):
+        if not hasattr(self, 'input_channels'):
+            self.input_channels = 1
         if x.shape[1] == 4 and self.input_channels == 1:
             x = x[:, 0:1, :, :] # extract Depth only
         elif x.shape[1] == 4 and self.input_channels == 3:

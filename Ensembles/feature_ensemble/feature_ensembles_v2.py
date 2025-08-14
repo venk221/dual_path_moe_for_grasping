@@ -1,4 +1,4 @@
-# feature_ensembles_v3.py
+# feature_ensembles_v2.py
 # Complete implementation with ImprovedOptimizedEnsemble and all supporting functions
 
 import torch
@@ -73,317 +73,190 @@ class ExpertAdapter(nn.Module):
             _ = self.base_model(x)
         return self.features
 
-
 class ImprovedOptimizedEnsemble(nn.Module):
     """
-    Enhanced ensemble with better router design and training dynamics.
+    Final, production-ready version of the ensemble, specifically configured for 6 experts.
+    This version includes all suggested best practices and helper functions.
     """
-    def __init__(self, gr_ch=128, gg_ch=8, gp_ch=32, unified_channels=64, num_experts=3,
-                 use_hard_routing=True, tau=1.0, router_hidden_dim=128):
+    def __init__(self, 
+                 gr_jac_ch=128, gg_jac_ch=8, gp_jac_ch=32,
+                 gr_cor_ch=64, gg_cor_ch=8, gp_cor_ch=6,
+                 unified_channels=64,
+                 num_experts=6,
+                 use_hard_routing=True, 
+                 tau=2.0,  # Recommended to start higher for 6 experts
+                 router_hidden_dim=192): # Recommended size for 6 experts
         super().__init__()
         
-        self.gr_ch = gr_ch
-        self.gg_ch = gg_ch  
-        self.gp_ch = gp_ch
         self.num_experts = num_experts
         self.use_hard_routing = use_hard_routing
         self.tau = tau
         self.training_step = 0
         
+        self.expert_order = [
+            'GRCNN_Jacquard', 'GGCNN_Jacquard', 'GPNN_Jacquard',
+            'GRCNN_Cornell',  'GGCNN_Cornell',  'GPNN_Cornell'
+        ]
+        
         unified_groups = min(32, unified_channels // 2 if unified_channels > 1 else 1)
-        
-        # 1. Projection layers to unified space
-        self.project_gr = nn.Sequential(
-            nn.Conv2d(gr_ch, unified_channels, kernel_size=1),
-            nn.GroupNorm(unified_groups, unified_channels),
-            nn.ReLU()
-        )
-        self.project_gg = nn.Sequential(
-            nn.Conv2d(gg_ch, unified_channels, kernel_size=1),
-            nn.GroupNorm(unified_groups, unified_channels),
-            nn.ReLU()
-        )
-        self.project_gp = nn.Sequential(
-            nn.Conv2d(gp_ch, unified_channels, kernel_size=1),
-            nn.GroupNorm(unified_groups, unified_channels),
-            nn.ReLU()
-        )
-        
-        # 2. IMPROVED ROUTER: Uses separate feature processing
-        # Process each expert's features independently before routing decision
+        self.projection_layers = nn.ModuleDict({
+            'GRCNN_Jacquard': nn.Sequential(nn.Conv2d(gr_jac_ch, unified_channels, 1), nn.GroupNorm(unified_groups, unified_channels), nn.ReLU()),
+            'GGCNN_Jacquard': nn.Sequential(nn.Conv2d(gg_jac_ch, unified_channels, 1), nn.GroupNorm(unified_groups, unified_channels), nn.ReLU()),
+            'GPNN_Jacquard': nn.Sequential(nn.Conv2d(gp_jac_ch, unified_channels, 1), nn.GroupNorm(unified_groups, unified_channels), nn.ReLU()),
+            'GRCNN_Cornell':  nn.Sequential(nn.Conv2d(gr_cor_ch, unified_channels, 1), nn.GroupNorm(unified_groups, unified_channels), nn.ReLU()),
+            'GGCNN_Cornell':  nn.Sequential(nn.Conv2d(gg_cor_ch, unified_channels, 1), nn.GroupNorm(unified_groups, unified_channels), nn.ReLU()),
+            'GPNN_Cornell':  nn.Sequential(nn.Conv2d(gp_cor_ch, unified_channels, 1), nn.GroupNorm(unified_groups, unified_channels), nn.ReLU()),
+        })
+
         self.router_feature_processor = nn.Sequential(
-            nn.Conv2d(unified_channels * num_experts, router_hidden_dim, kernel_size=3, padding=1),
-            nn.BatchNorm2d(router_hidden_dim),
-            nn.ReLU(),
-            nn.Conv2d(router_hidden_dim, router_hidden_dim, kernel_size=3, padding=1),
-            nn.BatchNorm2d(router_hidden_dim),
-            nn.ReLU()
+            nn.Conv2d(unified_channels * num_experts, router_hidden_dim, 3, padding=1),
+            nn.BatchNorm2d(router_hidden_dim), nn.ReLU(),
+            nn.Conv2d(router_hidden_dim, router_hidden_dim, 3, padding=1),
+            nn.BatchNorm2d(router_hidden_dim), nn.ReLU()
         )
-        
-        # Global and local routing paths
         self.global_router = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(router_hidden_dim, router_hidden_dim // 2, kernel_size=1),
-            nn.ReLU(),
-            nn.Conv2d(router_hidden_dim // 2, num_experts, kernel_size=1)
+            nn.Conv2d(router_hidden_dim, router_hidden_dim // 2, 1), nn.ReLU(),
+            nn.Conv2d(router_hidden_dim // 2, num_experts, 1)
         )
-        
-        self.local_router = nn.Sequential(
-            nn.Conv2d(router_hidden_dim, num_experts, kernel_size=1)
-        )
-        
-        # 3. Enhanced prediction head with residual connection
+        self.local_router = nn.Sequential(nn.Conv2d(router_hidden_dim, num_experts, 1))
         self.prediction_head = nn.Sequential(
-            nn.Conv2d(unified_channels, unified_channels, kernel_size=3, padding=1),
-            nn.BatchNorm2d(unified_channels),
-            nn.ReLU(),
-            nn.Conv2d(unified_channels, unified_channels, kernel_size=3, padding=1),
-            nn.BatchNorm2d(unified_channels),
-            nn.ReLU(),
-            nn.Conv2d(unified_channels, 4, kernel_size=1),
+            nn.Conv2d(unified_channels, unified_channels, 3, padding=1),
+            nn.BatchNorm2d(unified_channels), nn.ReLU(),
+            nn.Conv2d(unified_channels, unified_channels, 3, padding=1),
+            nn.BatchNorm2d(unified_channels), nn.ReLU(),
+            nn.Conv2d(unified_channels, 4, 1),
             nn.Upsample(size=(300, 300), mode='bilinear', align_corners=False)
         )
-        
-        # 4. Learnable combination weights for global/local routing
-        self.routing_combination = nn.Parameter(torch.tensor([0.3, 0.7]))  # [global, local]
+        self.routing_combination = nn.Parameter(torch.tensor([0.3, 0.7]))
         
         self._print_parameter_info()
 
     def _print_parameter_info(self):
-        """Print trainable parameter information."""
+        """Prints trainable parameter information."""
         total_params = sum(p.numel() for p in self.parameters())
         trainable_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
         
         print("\n--- [ImprovedOptimizedEnsemble] Parameter Info ---")
         print(f"  - Total parameters: {total_params:,}")
         print(f"  - Trainable parameters: {trainable_params:,}")
-        print(f"  - Trainable percentage: {100 * trainable_params / total_params:.2f}%")
         
-        # Break down by component
         router_params = sum(p.numel() for m in [self.router_feature_processor, self.global_router, self.local_router] for p in m.parameters())
-        proj_params = sum(p.numel() for m in [self.project_gr, self.project_gg, self.project_gp] for p in m.parameters())
+        proj_params = sum(p.numel() for p in self.projection_layers.parameters())
         head_params = sum(p.numel() for p in self.prediction_head.parameters())
         
         print(f"  - Router components: {router_params:,}")
         print(f"  - Projections: {proj_params:,}")
         print(f"  - Prediction head: {head_params:,}")
-        print(f"  - Architecture: Dual-path router with feature processing")
         print("----------------------------------------------------\n")
 
+    def _get_current_tau(self):
+        """Calculates the current Gumbel-Softmax temperature based on training step."""
+        if self.training:
+            # Anneal temperature during training for smoother learning
+            return max(0.1, self.tau * 0.95 ** (self.training_step // 1000))
+        return self.tau # Return fixed tau during eval
+
     def forward(self, expert_features_dict):
-        """Enhanced forward pass with better routing mechanism."""
+        """Performs the forward pass: projects, routes, and fuses expert features."""
+        # Project all features first
+        projected_features = [
+            self.projection_layers[name](expert_features_dict[name])
+            for name in self.expert_order
+        ]
+
+        # Calculate max H, W from projected features for safer alignment
+        max_h = max([f.shape[2] for f in projected_features])
+        max_w = max([f.shape[3] for f in projected_features])
+        target_size = (max_h, max_w)
         
-        # 1. Project expert features into unified space
-        f_gr = self.project_gr(expert_features_dict['gr'])
-        f_gg = self.project_gg(expert_features_dict['gg'])
-        f_gp = self.project_gp(expert_features_dict['gp'])
-        
-        # Align spatial dimensions
-        target_size = f_gr.shape[2:]
-        f_gg_aligned = F.interpolate(f_gg, size=target_size, mode='bilinear', align_corners=False)
-        f_gp_aligned = F.interpolate(f_gp, size=target_size, mode='bilinear', align_corners=False)
-        
-        # 2. Process features for routing decision
-        router_input = torch.cat([f_gr, f_gg_aligned, f_gp_aligned], dim=1)
+        aligned_features = [
+            F.interpolate(p, size=target_size, mode='bilinear', align_corners=False) if p.shape[2:] != target_size else p
+            for p in projected_features
+        ]
+
+        router_input = torch.cat(aligned_features, dim=1)
         router_features = self.router_feature_processor(router_input)
         
-        # 3. Dual routing: global context + local decisions
-        global_logits = self.global_router(router_features)  # [B, num_experts, 1, 1]
-        local_logits = self.local_router(router_features)    # [B, num_experts, H, W]
+        global_logits = self.global_router(router_features)
+        local_logits = self.local_router(router_features)
         
-        # Broadcast global logits and combine
         global_logits = global_logits.expand_as(local_logits)
         combined_weights = F.softmax(self.routing_combination, dim=0)
         routing_logits = combined_weights[0] * global_logits + combined_weights[1] * local_logits
         
-        # 4. Generate gates with temperature annealing during training
         if self.use_hard_routing and self.training:
-            # Anneal temperature during training for smoother learning
-            current_tau = max(0.1, self.tau * 0.95 ** (self.training_step // 1000))
+            current_tau = self._get_current_tau()
             with torch.cuda.amp.autocast(enabled=False):
                 gates = F.gumbel_softmax(routing_logits.float(), tau=current_tau, dim=1, hard=True).to(routing_logits.dtype)
         else:
             gates = F.softmax(routing_logits, dim=1)
         
-        # 5. Feature fusion with weighted combination
-        stacked_features = torch.stack([f_gr, f_gg_aligned, f_gp_aligned], dim=1)
+        stacked_features = torch.stack(aligned_features, dim=1)
         fused_features = (gates.unsqueeze(2) * stacked_features).sum(dim=1)
         
-        # 6. Generate final prediction
         final_prediction = self.prediction_head(fused_features)
     
         return final_prediction, routing_logits, gates
 
-    
-    # def compute_loss(self, x_rgbd, y_true, adapted_experts, epochs=0, total_epochs=0, lambda_router=0.1, lambda_balance=0.01, 
-    #                  lambda_entropy=0.001, epoch=0):
-    #     """
-    #     Enhanced loss function with better regularization and direct expert forward passes.
-    #     """
-    #     # 1. IMPROVEMENT: Direct expert forward passes instead of compute_loss
-    #     expert_features_dict = {}
-    #     expert_preds_list = []
-        
-    #     with torch.no_grad():
-    #         for name, expert in adapted_experts.items():
-    #             # Feature extraction (no gradients)
-    #             expert_features_dict[name] = expert.get_features(x_rgbd)
-                
-    #             # Direct forward pass instead of compute_loss
-    #             expert_pred = expert(x_rgbd)  # Much faster!
-                
-    #             # Handle different expert output formats
-    #             if isinstance(expert_pred, dict):
-    #                 # If expert returns dict like {'pos': ..., 'cos': ..., 'sin': ..., 'width': ...}
-    #                 pred_map = torch.cat([expert_pred['pos'], expert_pred['cos'], 
-    #                                     expert_pred['sin'], expert_pred['width']], dim=1)
-    #             elif isinstance(expert_pred, (list, tuple)):
-    #                 # If expert returns list/tuple of tensors
-    #                 pred_map = torch.cat(expert_pred, dim=1)
-    #             else:
-    #                 # If expert returns single tensor [B, 4, H, W]
-    #                 pred_map = expert_pred
-                
-    #             expert_preds_list.append(pred_map)
-        
-    #     # 2. Forward pass
-    #     final_prediction, routing_logits, gates = self.forward(expert_features_dict)
-        
-    #     # 3. Main task loss
-    #     gt_map = torch.cat(y_true, dim=1)
-    #     loss_main = F.mse_loss(final_prediction, gt_map)
-        
-    #     # # 4. Auxiliary router loss (oracle supervision)
-    #     expert_preds = torch.stack(expert_preds_list, dim=1)
-    #     per_expert_error = ((expert_preds - gt_map.unsqueeze(1))**2).mean(dim=2)
-    #     best_expert_per_pixel = per_expert_error.argmin(dim=1)
-        
-    #     target_for_router = F.interpolate(
-    #         best_expert_per_pixel.float().unsqueeze(1), 
-    #         size=routing_logits.shape[2:], 
-    #         mode='nearest'
-    #     ).long().squeeze(1)
-        
-    #     loss_router = F.cross_entropy(routing_logits, target_for_router)
-        
-    #     # 5. IMPROVED: Adaptive load balancing that becomes stricter over time
-    #     usage = gates.mean(dim=[0, 2, 3])
-    #     target_usage = 1.0 / self.num_experts
-        
-    #     # Early training: allow imbalance, later training: enforce balance
-    #     balance_strength = min(1.0, epoch / 20.0)  # Ramp up over 20 epochs
-    #     loss_balance = balance_strength * F.mse_loss(usage, torch.full_like(usage, target_usage))
-        
-    #     # 6. Entropy regularization to prevent over-confident routing early on
-    #     gate_entropy = -(gates * (gates + 1e-8).log()).sum(dim=1).mean()
-    #     target_entropy = torch.log(torch.tensor(float(self.num_experts), device=gate_entropy.device))
-    #     loss_entropy = F.mse_loss(gate_entropy, target_entropy)
-        
-    #     # 7. Combined loss with adaptive weighting
-    #     entropy_weight = max(0.0, lambda_entropy * (1.0 - epoch / 30.0))  # Reduce over time
-    #     total_loss = loss_main + lambda_router * loss_router + lambda_balance * loss_balance + entropy_weight * loss_entropy
-    #     # total_loss = loss_main + lambda_router * loss_router + lambda_balance * loss_balance + entropy_weight * loss_entropy
-
-    #     # 8. Enhanced metrics
-    #     with torch.no_grad():
-    #         softmax_gates = F.softmax(routing_logits, dim=1)
-    #         gate_confidence = softmax_gates.max(dim=1)[0].mean()  # How confident are decisions?
-    #         gate_std_per_expert = softmax_gates.std(dim=[0, 2, 3])
-    #         spatial_consistency = self._compute_spatial_consistency(softmax_gates)
-
-    #     return {
-    #         'loss': total_loss,
-    #         'pred': {
-    #             'pos': final_prediction[:, 0:1], 
-    #             'cos': final_prediction[:, 1:2], 
-    #             'sin': final_prediction[:, 2:3], 
-    #             'width': final_prediction[:, 3:4]
-    #         },
-    #         'losses': {
-    #             'loss_main': loss_main,
-    #             'loss_router': loss_router,
-    #             'loss_balance': loss_balance,
-    #             'loss_entropy': loss_entropy
-    #         },
-    #         'metrics': {
-    #             'expert_usage': usage,
-    #             'expert_gate_std': gate_std_per_expert,
-    #             'gate_confidence': gate_confidence,
-    #             'spatial_consistency': spatial_consistency,
-    #             'routing_weights': F.softmax(self.routing_combination, dim=0),
-    #             'routing_entropy': gate_entropy,
-    #             'current_tau': max(0.1, self.tau * 0.95 ** (self.training_step // 1000)) if self.training else self.tau
-    #         }
-    #     }
-
     def compute_loss(self, x_rgbd, y_true, adapted_experts, expert_features_dict, epoch=0, total_epochs=0, **kwargs):
-        """
-        Refactored loss function that accepts a pre-computed dictionary of expert features.
-        This allows for interventions like sanity checks in the training loop.
-        """
-        # 1. THE FEATURE EXTRACTION IS NOW DONE OUTSIDE. We just use the provided dict.
+        """Computes the total loss, including main task loss and router regularization."""
         expert_preds_list = []
-        
-        # We still need the real expert predictions for the oracle loss.
         with torch.no_grad():
-            for name, expert in adapted_experts.items():
-                expert_pred = expert(x_rgbd)  # Much faster!
+            for name in self.expert_order:
+                expert_pred = adapted_experts[name](x_rgbd)
                 
-                # Handle different expert output formats
                 if isinstance(expert_pred, dict):
                     pred_map = torch.cat([expert_pred['pos'], expert_pred['cos'], 
                                         expert_pred['sin'], expert_pred['width']], dim=1)
                 elif isinstance(expert_pred, (list, tuple)):
+                    # Added assertion for extra safety
+                    assert len(expert_pred) == 4, f"Expected expert '{name}' to return a list/tuple of 4 tensors."
                     pred_map = torch.cat(expert_pred, dim=1)
                 else:
                     pred_map = expert_pred
                 
                 expert_preds_list.append(pred_map)
         
-        # 2. Forward pass (uses the provided expert_features_dict, which might be garbage)
         final_prediction, routing_logits, gates = self.forward(expert_features_dict)
-        
-        # 3. Main task loss
         gt_map = torch.cat(y_true, dim=1)
         loss_main = F.mse_loss(final_prediction, gt_map)
         
-        # 4. Auxiliary router loss (oracle supervision)
+        # Oracle supervision loss for the router (pixel-wise)
         expert_preds = torch.stack(expert_preds_list, dim=1)
         per_expert_error = ((expert_preds - gt_map.unsqueeze(1))**2).mean(dim=2)
         best_expert_per_pixel = per_expert_error.argmin(dim=1)
         
         target_for_router = F.interpolate(
-            best_expert_per_pixel.float().unsqueeze(1), 
-            size=routing_logits.shape[2:], 
+            best_expert_per_pixel.float().unsqueeze(1),
+            size=routing_logits.shape[2:],
             mode='nearest'
         ).long().squeeze(1)
-        
         loss_router = F.cross_entropy(routing_logits, target_for_router)
-        
-        # 5. IMPROVED: Adaptive load balancing that becomes stricter over time
+
+        # Load balancing and entropy losses
         usage = gates.mean(dim=[0, 2, 3])
         target_usage = 1.0 / self.num_experts
         balance_strength = min(1.0, epoch / 20.0)
         loss_balance = balance_strength * F.mse_loss(usage, torch.full_like(usage, target_usage))
         
-        # 6. Entropy regularization to prevent over-confident routing early on
         gate_entropy = -(gates * (gates + 1e-8).log()).sum(dim=1).mean()
         target_entropy = torch.log(torch.tensor(float(self.num_experts), device=gate_entropy.device))
         loss_entropy = F.mse_loss(gate_entropy, target_entropy)
         
-        # 7. Combined loss with adaptive weighting
+        # Combine losses
         lambda_entropy = kwargs.get('lambda_entropy', 0.001)
         lambda_router = kwargs.get('lambda_router', 0.1)
         lambda_balance = kwargs.get('lambda_balance', 0.01)
         entropy_weight = max(0.0, lambda_entropy * (1.0 - epoch / 30.0))
         total_loss = loss_main + lambda_router * loss_router + lambda_balance * loss_balance + entropy_weight * loss_entropy
 
-        # 8. Enhanced metrics
+        # Calculate metrics for logging
         with torch.no_grad():
             softmax_gates = F.softmax(routing_logits, dim=1)
             gate_confidence = softmax_gates.max(dim=1)[0].mean()
             gate_std_per_expert = softmax_gates.std(dim=[0, 2, 3])
-            spatial_consistency = self._compute_spatial_consistency(softmax_gates)
+            spatial_consistency = gates.std(dim=[2, 3]).mean()
 
         return {
             'loss': total_loss,
@@ -406,171 +279,19 @@ class ImprovedOptimizedEnsemble(nn.Module):
                 'spatial_consistency': spatial_consistency.item(),
                 'routing_weights': F.softmax(self.routing_combination, dim=0).detach().cpu(),
                 'routing_entropy': gate_entropy.item(),
-                'current_tau': max(0.1, self.tau * 0.95 ** (self.training_step // 1000)) if self.training else self.tau
+                'current_tau': self._get_current_tau()
             }
         }
+        
+    def set_training_step(self, step):
+        """Updates the training step, used for temperature annealing."""
+        self.training_step = step
         
     def _compute_spatial_consistency(self, gates):
         """Compute how spatially consistent the routing decisions are."""
         # Simple measure: standard deviation of gates across spatial dimensions
         spatial_std = gates.std(dim=[2, 3]).mean()
         return spatial_std
-
-    def set_training_step(self, step):
-        """Call this to enable temperature annealing."""
-        self.training_step = step
-
-
-# BASELINE MODEL (from your original code for comparison)
-class OptimizedFrozenExpertsEnsemble(nn.Module):
-    """
-    BASELINE (FLAWED) ARCHITECTURE: The router sees the raw input (x_rgbd), which is
-    disconnected from the feature space it's gating. Kept for ablation studies.
-    """
-    def __init__(self, gr_ch=128, gg_ch=8, gp_ch=32, unified_channels=64, num_experts=3, 
-                 use_hard_routing=True, tau=1.0):
-        super().__init__()
-        
-        self.gr_ch = gr_ch
-        self.gg_ch = gg_ch  
-        self.gp_ch = gp_ch
-        self.num_experts = num_experts
-        self.use_hard_routing = use_hard_routing
-        self.tau = tau
-        
-        unified_groups = min(unified_channels, max(1, unified_channels // 4))
-        
-        # 1. Projection layers
-        self.project_gr = nn.Sequential(
-            nn.Conv2d(gr_ch, unified_channels, kernel_size=1),
-            nn.GroupNorm(unified_groups, unified_channels),
-            nn.ReLU()
-        )
-        self.project_gg = nn.Sequential(
-            nn.Conv2d(gg_ch, unified_channels, kernel_size=1),
-            nn.GroupNorm(unified_groups, unified_channels),
-            nn.ReLU()
-        )
-        self.project_gp = nn.Sequential(
-            nn.Conv2d(gp_ch, unified_channels, kernel_size=1),
-            nn.GroupNorm(unified_groups, unified_channels),
-            nn.ReLU()
-        )
-        
-        # 2. FLAW: Router takes raw RGBD input
-        self.router = nn.Sequential(
-            nn.Conv2d(4, 32, kernel_size=5, stride=2, padding=2),
-            nn.BatchNorm2d(32), nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
-            nn.BatchNorm2d(64), nn.ReLU(),
-            nn.Conv2d(64, num_experts, kernel_size=1)
-        )
-        
-        # 3. Prediction Head
-        self.prediction_head = nn.Sequential(
-            nn.Conv2d(unified_channels, unified_channels, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.Conv2d(unified_channels, 4, kernel_size=1),
-            nn.Upsample(size=(300, 300), mode='bilinear', align_corners=False)
-        )
-        
-        self._print_parameter_info()
-    
-    def _print_parameter_info(self):
-        total_params = sum(p.numel() for p in self.parameters())
-        trainable_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        print("\n--- [OptimizedFrozenExpertsEnsemble - BASELINE] Parameter Info ---")
-        print(f"  - Total Trainable Parameters: {trainable_params:,} ({100 * trainable_params / total_params:.2f}%)")
-        print("  - FLAWED Architecture: Router sees raw input, requires auxiliary loss.")
-        print("---------------------------------------------------------------------\n")
-
-    def forward(self, x_rgbd, expert_features_dict):
-        # 1. Project expert features
-        f_gr = self.project_gr(expert_features_dict['gr'])
-        f_gg = self.project_gg(expert_features_dict['gg'])
-        f_gp = self.project_gp(expert_features_dict['gp'])
-        
-        # 2. FLAW: Routing decision is based on raw input, not features
-        routing_logits = self.router(x_rgbd)
-        target_size = f_gr.shape[2:]
-        routing_logits = F.interpolate(routing_logits, size=target_size, mode='bilinear', align_corners=False)
-        
-        # 3. Gating
-        if self.use_hard_routing and self.training:
-            with torch.cuda.amp.autocast(enabled=False):
-                gates = F.gumbel_softmax(routing_logits.float(), tau=self.tau, dim=1, hard=True).to(routing_logits.dtype)
-        else:
-            gates = F.softmax(routing_logits, dim=1)
-        
-        # 4. Feature fusion
-        f_gg = F.interpolate(f_gg, size=target_size, mode='bilinear', align_corners=False)
-        f_gp = F.interpolate(f_gp, size=target_size, mode='bilinear', align_corners=False)
-        stacked_features = torch.stack([f_gr, f_gg, f_gp], dim=1)
-        fused_features = (gates.unsqueeze(2) * stacked_features).sum(1)
-        
-        # 5. Final prediction
-        final_prediction = self.prediction_head(fused_features)
-    
-        return final_prediction, routing_logits, gates
-
-    def compute_loss(self, x_rgbd, y_true, adapted_experts, lambda_router=0.1, lambda_balance=0.01):
-        # Same as in your original code but with direct forward passes
-        expert_features_dict = {}
-        expert_preds_list = []
-        
-        with torch.no_grad():
-            for name, expert in adapted_experts.items():
-                expert_features_dict[name] = expert.get_features(x_rgbd)
-                expert_pred = expert(x_rgbd)
-                
-                if isinstance(expert_pred, dict):
-                    pred_map = torch.cat([expert_pred['pos'], expert_pred['cos'], 
-                                          expert_pred['sin'], expert_pred['width']], dim=1)
-                elif isinstance(expert_pred, (list, tuple)):
-                    pred_map = torch.cat(expert_pred, dim=1)
-                else:
-                    pred_map = expert_pred
-                expert_preds_list.append(pred_map)
-        
-        final_prediction, routing_logits, gates = self.forward(x_rgbd, expert_features_dict)
-        
-        gt_map = torch.cat(y_true, dim=1)
-        loss_main = F.mse_loss(final_prediction, gt_map)
-        
-        expert_preds = torch.stack(expert_preds_list, dim=1)
-        per_expert_error = ((expert_preds - gt_map.unsqueeze(1))**2).mean(dim=2)
-        best_expert_per_pixel = per_expert_error.argmin(dim=1)
-        target_for_router = F.interpolate(
-            best_expert_per_pixel.float().unsqueeze(1), 
-            size=routing_logits.shape[2:], 
-            mode='nearest'
-        ).long().squeeze(1)
-        loss_router = F.cross_entropy(routing_logits, target_for_router)
-        
-        usage = gates.float().mean(dim=[0, 2, 3])
-        loss_balance = (usage * (usage + 1e-8).log()).sum()
-        
-        total_loss = loss_main + lambda_router * loss_router + lambda_balance * loss_balance
-        
-        return {
-            'loss': total_loss,
-            'pred': {
-                'pos': final_prediction[:, 0:1], 
-                'cos': final_prediction[:, 1:2], 
-                'sin': final_prediction[:, 2:3], 
-                'width': final_prediction[:, 3:4]
-            },
-            'losses': {
-                'loss_main': loss_main,
-                'loss_router': loss_router,
-                'loss_balance': loss_balance
-            },
-            'metrics': {
-                'expert_usage': usage,
-                'routing_entropy': -(gates * (gates + 1e-8).log()).sum(dim=1).mean(),
-            }
-        }
-
 
 def verify_expert_shapes(adapted_experts, sample_input):
     """
@@ -634,8 +355,10 @@ def smoke_test_ensemble(model, adapted_experts, device='cuda'):
     with torch.no_grad():
         if isinstance(model, ImprovedOptimizedEnsemble):
             # New model only needs expert features
+            model = model.to(device)
             out, logits, gates = model(expert_features)
         else:
+            model = model.to(device)
             # Old model needs both x_rgbd and expert features
             out, logits, gates = model(dummy, expert_features)
             

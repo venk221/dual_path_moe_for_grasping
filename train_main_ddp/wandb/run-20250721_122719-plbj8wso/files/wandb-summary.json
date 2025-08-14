@@ -1,0 +1,1 @@
+{"state":"failed","error_message":"One or more expert channels were not detected in 'detected' dict: {'GRCNN_Jacquard': 128, 'GPNN_Jacquard': 6, 'GRCNN_Cornell': 64, 'GPNN_Cornell': 6}","_wandb":{"runtime":31}}

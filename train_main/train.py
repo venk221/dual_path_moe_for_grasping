@@ -5,430 +5,340 @@ import logging
 import gc
 import pickle
 from datetime import datetime
+from collections import OrderedDict
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
 import optuna
-from collections import OrderedDict
 import wandb
 
-# Add the project root to the Python path for clean local imports.
+# --- Project and Expert Model Path Setup ---
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# Local imports
+sys.path.append('/home/vmullur/en_learning_mer/ensemble_learning/Experts/Generative')
+sys.path.append('/home/vmullur/en_learning_mer/ensemble_learning/Experts/Residual')
+
+# --- Local Imports ---
+from Datasets.jacquard import JacquardDataset
+from Datasets.combined_alt_2 import Dataset as CJDataset
 from train_main.config import parse_args
 from train_main.engine import objective, evaluate
 from train_main.models.factory import create_model, setup_expert_adapters
 from train_main.utils.logging_setup import setup_logging
 from train_main.utils.data_handling import create_data_splits, get_model_input_details
 
-# HACK: Add paths to find expert model definitions.
-from Datasets.jacquard import JacquardDataset
-sys.path.append('/home/vmullur/en_learning/Experts/Generative')
-sys.path.append('/home/vmullur/en_learning/Experts/Residual')
-
 logger = logging.getLogger(__name__)
+
+# ============================================================================== 
+# === HELPER FUNCTIONS =========================================================
+# ==============================================================================
+
+def _strip_module_prefix(state_dict):
+    """Removes the 'module.' prefix from state_dict keys if present."""
+    if not any(k.startswith('module.') for k in state_dict.keys()):
+        return state_dict
+    new_state_dict = OrderedDict()
+    for k, v in state_dict.items():
+        new_state_dict[k.replace('module.', '', 1)] = v
+    return new_state_dict
+
+def _load_state_dict_flex(checkpoint_obj):
+    """
+    Accepts torch.load output and returns a plain state_dict.
+    Supports formats:
+      - raw state_dict (OrderedDict)
+      - {'state_dict': ...}  or {'model_state_dict': ...}
+    Raises ValueError if unsupported (e.g., a pickled full model).
+    """
+    if isinstance(checkpoint_obj, dict):
+        # common keys
+        for k in ['state_dict', 'model_state_dict', 'model', 'net', 'weights']:
+            if k in checkpoint_obj and isinstance(checkpoint_obj[k], (dict, OrderedDict)):
+                return _strip_module_prefix(checkpoint_obj[k])
+        # raw state_dict
+        if all(isinstance(v, torch.Tensor) for v in checkpoint_obj.values()):
+            return _strip_module_prefix(checkpoint_obj)
+    raise ValueError("Unsupported checkpoint format for state_dict loading.")
+
+def load_expert_from_config(config, device, logger):
+    """
+    Loads a single expert model using a configuration dictionary.
+    This function precisely implements the user's original, correct loading logic.
+    """
+    model_name = config['model_name']
+    weight_path = config['weight_path']
+    input_channels = config['input_channels']
+    
+    logger.info(f"Attempting to load {model_name} from: {weight_path}")
+    
+    if not os.path.exists(weight_path):
+        logger.error(f"Weight file not found: {weight_path}")
+        return None
+
+    try:
+        if weight_path.endswith('.pth'):
+            logger.info(f"Detected '.pth' file for {model_name}, loading as state_dict.")
+            model = create_model(model_name, input_channels, 300, 300, logger, adapted_experts=None)
+            state_dict = torch.load(weight_path, map_location=device)
+            state_dict = _strip_module_prefix(state_dict)
+            model.load_state_dict(state_dict)
+        else:
+            logger.info(f"Detected full model file for {model_name}, loading directly.")
+            model = torch.load(weight_path, map_location=device, weights_only=False)
+        
+        model = model.to(device)
+        model.eval()
+        logger.info(f"{model_name} loaded successfully and set to evaluation mode.")
+        return model
+
+    except Exception as e:
+        logger.error(f"Failed to load {model_name}: {e}", exc_info=True)
+        logger.warning(f"{model_name} will be set to None - performance may be poor!")
+        return None
+
+def run_final_evaluation(model_path, dataset, args, best_trial_params, adapted_experts, all_loaded_experts, device, eval_name):
+    """Encapsulates the logic for evaluating a trained model on a given dataset."""
+    if not dataset or len(dataset) == 0:
+        logger.warning(f"Dataset for '{eval_name}' is empty. Skipping."); return None
+    if not model_path or not os.path.exists(model_path):
+        logger.error(f"Model path for '{eval_name}' not found: {model_path}. Skipping."); return None
+
+    logger.info(f"\n--- Evaluating Best Model on '{eval_name}' Dataset ---")
+    try:
+        temp_loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
+        input_channels, height, width = get_model_input_details(temp_loader, device)
+        del temp_loader
+
+        model = create_model(args.model, input_channels, height, width, logger, adapted_experts=adapted_experts)
+        model.load_state_dict(torch.load(model_path, map_location=device))
+        if torch.cuda.device_count() > 1: model = nn.DataParallel(model)
+        model = model.to(device); model.eval()
+
+        eval_bs = best_trial_params.get('batch_size', args.fixed_bs or 16)
+        data_loader = DataLoader(dataset, batch_size=eval_bs, shuffle=False, num_workers=0, pin_memory=False)
+        
+        results = evaluate(
+            model, 0, 0, data_loader, adapted_experts, 
+            all_loaded_experts, 
+            device, f"final_{eval_name}", args.use_amp
+        )
+        logger.info(f"Final '{eval_name}' Results: Loss: {results['loss']:.4f}, IOU@0.50: {results['iou_050']:.4f}")
+        del model, data_loader; gc.collect(); torch.cuda.empty_cache()
+        return results
+    except Exception as e:
+        logger.error(f"Failed to evaluate on '{eval_name}': {e}", exc_info=True); return None
+
+# >>> NEW: evaluate a model instance that we've just loaded (no path on disk)
+def run_eval_with_model_instance(model, dataset, args, adapted_experts, all_loaded_experts, device, eval_name, batch_size=16):
+    if not dataset or len(dataset) == 0:
+        logger.warning(f"Dataset for '{eval_name}' is empty. Skipping."); return None
+    try:
+        model.eval()
+        data_loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=False)
+        results = evaluate(
+            model, 0, 0, data_loader, adapted_experts,
+            all_loaded_experts, device, f"final_{eval_name}", args.use_amp
+        )
+        logger.info(f"[Pretrained] '{eval_name}' Results: Loss: {results['loss']:.4f}, IOU@0.50: {results['iou_050']:.4f}")
+        del data_loader; gc.collect(); torch.cuda.empty_cache()
+        return results
+    except Exception as e:
+        logger.error(f"Failed to evaluate pretrained model on '{eval_name}': {e}", exc_info=True); return None
+
 
 def main():
     args = parse_args()
     
-    # Setup directories and logging for this run.
+    # --- Setup ---
     curr_time = datetime.now().strftime("%Y%m%d_%H%M%S")
-    os.makedirs(args.log_base_dir, exist_ok=True)
     setup_logging(args, curr_time)
     os.makedirs(args.out_dir, exist_ok=True)
-
-    # Standard PyTorch setup.
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     torch.backends.cudnn.benchmark = True
-    
-    logger.info(f"Script started: {curr_time}, Device: {device}, PyTorch: {torch.__version__}")
-    logger.info(f"Arguments: {vars(args)}")
+    logger.info(f"Script started: {curr_time}, Device: {device}, Args: {vars(args)}")
+
+    # --- Centralized Master Configuration for ALL Experts ---
+    ALL_EXPERT_CONFIGS = {
+        'GGCNN_Jacquard': {
+            'model_name': 'GGCNN_Jacquard',
+            'weight_path': '/home/vmullur/en_learning_mer/ensemble_learning/Experts/Generative/pretrained_weights/jacquard/depth/epoch_34_iou_0.89',
+            'input_channels': 1
+        },
+        'GRCNN_Jacquard': {
+            'model_name': 'GRCNN_Jacquard',
+            'weight_path': '/home/vmullur/en_learning_mer/ensemble_learning/Experts/Residual/trained-models/jacquard-rgbd-grconvnet3-drop0-ch32/epoch_48_iou_0.93',
+            'input_channels': 4
+        },
+        'GPNN_Jacquard': {
+            'model_name': 'GPNN_Jacquard',
+            'weight_path': '/home/vmullur/en_learning_mer/ensemble_learning/Experts/GPNN/pretrained_models/jacquard/epoch_48_iou_0.75',
+            'input_channels': 4
+        },
+        'GGCNN_Cornell': {
+            'model_name': 'GGCNN_Cornell',
+            'weight_path': '/home/vmullur/en_learning_mer/ensemble_learning/Experts/Generative/pretrained_weights/cornell/depth/ggcnn_epoch_23_cornell',
+            'input_channels': 1
+        },
+        'GRCNN_Cornell': {
+            'model_name': 'GRCNN_Cornell', 
+            'weight_path': '/home/vmullur/en_learning_mer/ensemble_learning/Experts/Residual/trained-models/cornell-randsplit-rgbd-grconvnet3-drop1-ch16/epoch_30_iou_0.97',
+            'input_channels': 4
+        },
+        'GPNN_Cornell': {
+            'model_name': 'GPNN_Cornell',
+            'weight_path': '/home/vmullur/en_learning_mer/ensemble_learning/Experts/GPNN/pretrained_models/cornell/epoch_40_iou_0.76',
+            'input_channels': 4
+        }
+    }
 
     # --- Dataset and Expert Model Loading ---
-    logger.info("Loading dataset...")
+    all_loaded_experts = {}
+    adapted_experts = None
     try:
         if args.net_type == 'ensemble':
+            full_dataset = CJDataset(
+                data_dir=args.dataset_path,           
+                output_size=(300, 300),               
+                dep=True,                             
+                rgb=True,
+                rebalance_datasets=False,              
+                seed=args.seed,
+                augment=False                         
+            )
+            # Load all experts (unchanged)
+            logger.info("--- Loading All Available Expert Models ---")
+            for expert_key, config in ALL_EXPERT_CONFIGS.items():
+                all_loaded_experts[expert_key] = load_expert_from_config(config, device, logger)
+            loaded_keys = [key for key, model in all_loaded_experts.items() if model is not None]
+            if not loaded_keys:
+                logger.error("No expert models could be loaded. Cannot proceed."); sys.exit(1)
+            logger.info(f"Model Loading Summary: {len(loaded_keys)}/{len(ALL_EXPERT_CONFIGS)} total models loaded.")
+            adapted_experts = setup_expert_adapters(all_loaded_experts, device)
+            logger.info("Expert adapters created for active models.")
+        elif args.net_type != 'expert':
             full_dataset = JacquardDataset(args.dataset_path, output_size=(300, 300), dep=True, rgb=True)
-            # Paths to pre-trained expert models.
-            expert_configs = {
-                'GGCNN': {
-                    'model_name': 'GGCNN',
-                    'weight_path': '/home/vmullur/en_learning/Experts/Generative/pretrained_weights/jacquard/depth/epoch_34_iou_0.89'
-                },
-                'GRCNN': {
-                    'model_name': 'GRCNN', 
-                    'weight_path': '/home/vmullur/en_learning/Experts/Residual/trained-models/jacquard-rgbd-grconvnet3-drop0-ch32/epoch_48_iou_0.93'
-                },
-                'GPNN': {
-                    'model_name': 'GPNN',
-                    'weight_path': '/home/vmullur/en_learning/Experts/GPNN/pretrained_models/jacquard/epoch_48_iou_0.75'
-                }
-            }
+            logger.info(f"Loading dataset: {type(full_dataset).__name__}, Samples: {len(full_dataset)}")
 
-            # Load GGCNN expert model.
-            try:
-                logger.info(f"Loading GGCNN from: {expert_configs['GGCNN']['weight_path']}")
-                if expert_configs['GGCNN']['weight_path'].endswith('.pth'):
-                    # Load from a state dictionary file.
-                    logger.info("Detected '.pth' file – loading GGCNN as state_dict and creating model.")
-                    ggcnn_model = create_model(expert_configs['GGCNN']['model_name'], 1, 300, 300, logger, adapted_experts=None)
-                    state_dict = torch.load(expert_configs['GGCNN']['weight_path'], map_location=device)
-                    # Strip 'module.' prefix if saved from DataParallel.
-                    if any(k.startswith('module.') for k in state_dict.keys()):
-                        from collections import OrderedDict
-                        new_state_dict = OrderedDict()
-                        for k, v in state_dict.items():
-                            new_state_dict[k.replace('module.', '')] = v
-                        state_dict = new_state_dict
-                    ggcnn_model.load_state_dict(state_dict)
-                    logger.info(f"GGCNN loaded successfully as state_dict.")
-                else:
-                    # Load the entire model object.
-                    ggcnn_model = torch.load(expert_configs['GGCNN']['weight_path'], map_location=device, weights_only=False)
-                    logger.info(f"GGCNN loaded successfully as full model.")
-
-                # This block appears to be a redundant copy of the one above.
-                if expert_configs['GGCNN']['weight_path'].endswith('.pth'):
-                    logger.info("Detected '.pth' file – loading GGCNN as state_dict and creating model.")
-                    ggcnn_model = create_model(expert_configs['GGCNN']['model_name'], 1, 300, 300, logger, adapted_experts=None)
-                    state_dict = torch.load(expert_configs['GGCNN']['weight_path'], map_location=device)
-                    # Strip 'module.' prefix if saved from DataParallel.
-                    if any(k.startswith('module.') for k in state_dict.keys()):
-                        from collections import OrderedDict
-                        new_state_dict = OrderedDict()
-                        for k, v in state_dict.items():
-                            new_state_dict[k.replace('module.', '')] = v
-                        state_dict = new_state_dict
-                    ggcnn_model.load_state_dict(state_dict)
-                    logger.info(f"GGCNN loaded successfully as state_dict.")
-                else:
-                    # A safer way to load: create a new model and load its state_dict.
-                    ggcnn_model = create_model(expert_configs['GGCNN']['model_name'], 1, 300, 300, logger, adapted_experts=None)
-                    loaded_model = torch.load(expert_configs['GGCNN']['weight_path'], map_location=device, weights_only=False)
-                    ggcnn_model.load_state_dict(loaded_model.state_dict())
-                    logger.info(f"GGCNN loaded successfully as full model.")
-                ggcnn_model = ggcnn_model.to(device)
-            except Exception as e:
-                logger.error(f"Failed to load GGCNN: {e}", exc_info=True)
-                logger.warning("GGCNN will be set to None - performance will be poor!")
-                ggcnn_model = None
-
-            # Load GRCNN expert model.
-            try:
-                logger.info(f"Loading GRCNN from: {expert_configs['GRCNN']['weight_path']}")
-                if os.path.exists(expert_configs['GRCNN']['weight_path']):
-                    if expert_configs['GRCNN']['weight_path'].endswith('.pth'):
-                        logger.info("Detected '.pth' file – loading GRCNN as state_dict and creating model.")
-                        grcnn_model = create_model(expert_configs['GRCNN']['model_name'], 4, 300, 300, logger, adapted_experts=None)
-                        state_dict = torch.load(expert_configs['GRCNN']['weight_path'], map_location=device)
-                        if any(k.startswith('module.') for k in state_dict.keys()):
-                            from collections import OrderedDict
-                            new_state_dict = OrderedDict()
-                            for k, v in state_dict.items():
-                                new_state_dict[k.replace('module.', '')] = v
-                            state_dict = new_state_dict
-                        grcnn_model.load_state_dict(state_dict)
-                        logger.info(f"GRCNN loaded successfully as state_dict.")
-                    else:
-                        grcnn_model = torch.load(expert_configs['GRCNN']['weight_path'], map_location=device, weights_only=False)
-                        logger.info(f"GRCNN loaded successfully as full model.")
-                    
-                    grcnn_model = grcnn_model.to(device)
-                    grcnn_model.eval() # Set to evaluation mode.
-                    logger.info(f"GRCNN loaded successfully and set to evaluation mode.")
-                else:
-                    logger.error(f"GRCNN weight file not found: {expert_configs['GRCNN']['weight_path']}")
-                    grcnn_model = None
-            except Exception as e:
-                logger.error(f"Failed to load GRCNN: {e}", exc_info=True)
-                logger.warning("GRCNN will be set to None - performance will be poor!")
-                grcnn_model = None
-
-            # Load GPNN expert model.
-            try:
-                logger.info(f"Loading GPNN from: {expert_configs['GPNN']['weight_path']}")
-                if os.path.exists(expert_configs['GPNN']['weight_path']):
-                    if expert_configs['GPNN']['weight_path'].endswith('.pth'):
-                        logger.info("Detected '.pth' file – loading GPNN as state_dict and creating model.")
-                        gpnn_model = create_model(expert_configs['GPNN']['model_name'], 4, 300, 300, logger, adapted_experts=None)
-                        state_dict = torch.load(expert_configs['GPNN']['weight_path'], map_location=device)
-                        if any(k.startswith('module.') for k in state_dict.keys()):
-                            from collections import OrderedDict
-                            new_state_dict = OrderedDict()
-                            for k, v in state_dict.items():
-                                new_state_dict[k.replace('module.', '')] = v
-                            state_dict = new_state_dict
-                        gpnn_model.load_state_dict(state_dict)
-                        logger.info(f"GPNN loaded successfully as state_dict.")
-                    else:
-                        gpnn_model = torch.load(expert_configs['GPNN']['weight_path'], map_location=device, weights_only=False)
-                        logger.info(f"GPNN loaded successfully as full model.")
-                    
-                    gpnn_model = gpnn_model.to(device)
-                    gpnn_model.eval() # Set to evaluation mode.
-                    logger.info(f"GPNN loaded successfully and set to evaluation mode.")
-                else:
-                    logger.error(f"GPNN weight file not found: {expert_configs['GPNN']['weight_path']}")
-                    gpnn_model = None
-            except Exception as e:
-                logger.error(f"Failed to load GPNN: {e}", exc_info=True)
-                logger.warning("GPNN will be set to None - performance will be poor!")
-                gpnn_model = None
-
-            # Verify that we have enough expert models to proceed.
-            loaded_experts = [name for name, model in [('GGCNN', ggcnn_model), ('GRCNN', grcnn_model), ('GPNN', gpnn_model)] if model is not None]
-            failed_experts = [name for name, model in [('GGCNN', ggcnn_model), ('GRCNN', grcnn_model), ('GPNN', gpnn_model)] if model is None]
-            
-            logger.info(f"Successfully loaded experts: {loaded_experts}")
-            if failed_experts:
-                logger.warning(f"Failed to load experts: {failed_experts}")
-            
-            if len(loaded_experts) == 0:
-                logger.error("No expert models loaded. Cannot proceed."); sys.exit(1)
-            elif len(loaded_experts) < 3:
-                logger.warning(f"Only {len(loaded_experts)}/3 experts loaded. Continuing with available experts.")
-
-            # Create adapter layers to process expert model outputs.
-            adapted_experts = setup_expert_adapters(ggcnn_model, grcnn_model, gpnn_model, device)
-            logger.info("Expert adapters created successfully")
-
-        elif args.net_type == 'expert':
-            # Just load the dataset for training a single expert model.
-            full_dataset = JacquardDataset(args.dataset_path, output_size=(300, 300), dep=True, rgb=True)
-        else:
-            raise ValueError(f"Invalid network type '{args.net_type}'")
-        logger.info(f"Dataset loaded: {type(full_dataset).__name__}, Samples: {len(full_dataset)}")
     except Exception as e:
-        logger.error(f"Failed to load dataset: {e}", exc_info=True); sys.exit(1)
+        logger.error(f"Failed during initial loading: {e}", exc_info=True); sys.exit(1)
 
-    # --- Data Splitting ---
-    logger.info("Creating data splits...")
+    # >>> NEW: If a pretrained ensemble is provided, load and evaluate it, then exit.
+    if args.pretrained_ensemble:
+        weights_path = args.pretrained_ensemble
+        if not os.path.exists(weights_path):
+            logger.error(f"Pretrained ensemble file not found: {weights_path}")
+            sys.exit(1)
+
+        # Infer model input shape from the data
+        temp_loader = DataLoader(full_dataset, batch_size=1, shuffle=False, num_workers=0)
+        input_channels, height, width = get_model_input_details(temp_loader, device)
+        del temp_loader
+
+        # Create model skeleton and load weights
+        model_kwargs = {}
+        if args.unified_channels is not None:
+            model_kwargs['unified_channels'] = args.unified_channels
+        if args.router_hidden_dim is not None:
+            model_kwargs['router_hidden_dim'] = args.router_hidden_dim
+        logger.info(f"Loading pretrained ensemble weights from: {weights_path}")
+        ensemble_model = create_model(args.model, input_channels, height, width, logger, adapted_experts=adapted_experts)
+
+        try:
+            checkpoint = torch.load(weights_path, map_location=device)
+            try:
+                state_dict = _load_state_dict_flex(checkpoint)
+                ensemble_model.load_state_dict(state_dict, strict=True)
+            except ValueError:
+                # Fallback: user saved a full pickled model; try to use it directly
+                if isinstance(checkpoint, nn.Module):
+                    ensemble_model = checkpoint
+                else:
+                    raise
+        except Exception as e:
+            logger.error(f"Failed to load pretrained ensemble: {e}", exc_info=True)
+            sys.exit(1)
+
+        if torch.cuda.device_count() > 1:
+            ensemble_model = nn.DataParallel(ensemble_model)
+        ensemble_model = ensemble_model.to(device).eval()
+
+        # Create splits (for test set) and evaluate
+        test_indices, fold_splits = create_data_splits(
+            full_dataset,
+            train_split=args.train_split_ratio,
+            seed=args.seed,
+            images_per_object=args.images_per_object,
+            n_folds=args.n_folds
+        )
+        test_dataset = Subset(full_dataset, test_indices) if test_indices else None
+        eval_bs = args.fixed_bs or 16
+
+        if test_dataset:
+            run_eval_with_model_instance(
+                ensemble_model, test_dataset, args, adapted_experts, all_loaded_experts, device,
+                eval_name="test_set", batch_size=eval_bs
+            )
+        # Always also report on the full dataset
+        run_eval_with_model_instance(
+            ensemble_model, full_dataset, args, adapted_experts, all_loaded_experts, device,
+            eval_name="full_dataset", batch_size=eval_bs
+        )
+
+        logger.info(f"--- Pretrained evaluation finished at {datetime.now().strftime('%Y%m%d_%H%M%S')} ---")
+        return  # <<< IMPORTANT: skip training completely
+
+    # --- Data Splitting and Optuna Setup (unchanged path = train from scratch) ---
     test_indices, fold_splits = create_data_splits(
-        full_dataset, train_split=args.train_split_ratio, seed=args.seed,
-        images_per_object=args.images_per_object, n_folds=args.n_folds
+        full_dataset,
+        train_split=args.train_split_ratio,
+        seed=args.seed,
+        images_per_object=args.images_per_object,
+        n_folds=args.n_folds
     )
-    if not fold_splits:
-        logger.error("No K-Fold splits generated. Cannot proceed."); sys.exit(1)
-    
     test_dataset = Subset(full_dataset, test_indices) if test_indices else None
-    logger.info(f"Data splits: Test samples: {len(test_dataset) if test_dataset else 0}, Folds: {len(fold_splits)}")
-
-    # Set up Optuna for hyperparameter optimization.
     study_name_prefix = f"{args.model}_{args.net_type}_{curr_time}"
-    db_path = os.path.join(args.log_base_dir, "optuna_studies")
-    os.makedirs(db_path, exist_ok=True)
-    storage_name = f"sqlite:///{os.path.join(db_path, study_name_prefix + '.db')}" # Use a DB to allow resuming.
-    logger.info(f"Optuna study storage: {storage_name}")
-
-    # Save data splits for reproducibility.
-    splits_save_dir = os.path.join(args.log_base_dir, study_name_prefix)
-    os.makedirs(splits_save_dir, exist_ok=True)
-    splits_filename = os.path.join(splits_save_dir, "data_splits.pkl")
-    splits_to_save = {
-        'test_indices': test_indices,
-        'fold_splits': fold_splits,
-        'train_split_ratio': args.train_split_ratio,
-        'seed': args.seed,
-        'images_per_object': args.images_per_object,
-        'n_folds': args.n_folds
-    }
-    with open(splits_filename, 'wb') as f:
-        pickle.dump(splits_to_save, f)
-    logger.info(f"Data splits saved to {splits_filename}")
-    
+    storage_name = f"sqlite:///{os.path.join(args.log_base_dir, 'optuna_studies', study_name_prefix + '.db')}"
+    os.makedirs(os.path.dirname(storage_name.replace("sqlite:///", "")), exist_ok=True)
     study = optuna.create_study(
-        study_name=study_name_prefix, direction="maximize",
-        storage=storage_name, load_if_exists=True, # Allows resuming a study.
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=2, n_warmup_steps=max(1, args.min_epochs_trial // 2), interval_steps=1)
+        study_name=study_name_prefix,
+        direction="maximize",
+        storage=storage_name,
+        load_if_exists=True,
+        pruner=optuna.pruners.MedianPruner()
     )
-
-    logger.info(f"Starting/Resuming Optuna study: {study_name_prefix} ({args.n_trials_per_fold} trials/fold for {len(fold_splits)} folds).")
-
-    # K-fold cross-validation loop.
+    
+    logger.info(f"Starting/Resuming Optuna study: {study_name_prefix}")
     for fold_idx, (train_idx, val_idx) in enumerate(fold_splits):
-        current_fold_id = fold_idx + 1
-        logger.info(f"\n──────── Fold {current_fold_id}/{len(fold_splits)} ────────")
-        if not train_idx or not val_idx:
-            logger.warning(f"Fold {current_fold_id} has empty train/val splits. Skipping."); continue
-
+        logger.info(f"\n──────── Fold {fold_idx + 1}/{len(fold_splits)} ────────")
         train_dataset_fold = Subset(full_dataset, train_idx)
         val_dataset_fold = Subset(full_dataset, val_idx)
-        logger.info(f"Fold {current_fold_id}: Train: {len(train_dataset_fold)}, Val: {len(val_dataset_fold)}")
+        objective_with_args = lambda trial: objective(
+            trial, train_dataset_fold, val_dataset_fold, args, study_name_prefix, device, 
+            fold_idx + 1, all_loaded_experts, adapted_experts
+        )
+        study.optimize(objective_with_args, n_trials=args.n_trials_per_fold)
 
-        # Check if we already completed enough trials for this fold in a previous run.
-        completed_trials_for_fold = [
-            t for t in study.trials 
-            if t.user_attrs.get("fold_id") == current_fold_id and t.state == optuna.trial.TrialState.COMPLETE
-        ]
-        if len(completed_trials_for_fold) >= args.n_trials_per_fold:
-            logger.info(f"Fold {current_fold_id} already has enough completed trials. Skipping.")
-            continue
-        
-        remaining_trials_for_fold = args.n_trials_per_fold - len(completed_trials_for_fold)
-        if remaining_trials_for_fold <= 0:
-            logger.info(f"Fold {current_fold_id} has enough trials. Skipping."); continue
-        
-        logger.info(f"Optimizing {remaining_trials_for_fold} trials for Fold {current_fold_id}.")
-        # Use a lambda to pass all required arguments to the objective function.
-        objective_with_args = lambda trial_obj: objective(trial_obj, train_dataset_fold, val_dataset_fold, args, study_name_prefix, device, 
-                                                            current_fold_id, ggcnn_model, grcnn_model, gpnn_model, adapted_experts)
-        
-        try:
-            # Run the hyperparameter search for this fold.
-            study.optimize(objective_with_args, n_trials=remaining_trials_for_fold, timeout=None) 
-        except Exception as e:
-            logger.error(f"Error during Optuna study for fold {current_fold_id}: {e}", exc_info=True)
+    logger.info("\n--- Optuna Study Completed ---")
+    best_trial_overall = study.best_trial
+    overall_best_model_path = best_trial_overall.user_attrs.get("best_model_path_for_trial")
 
-    if not study.trials: logger.warning("No trials were run in the Optuna study."); sys.exit(1)
-
-    logger.info("\n--- Optuna Study Completed Across All Folds ---")
-    overall_best_model_path, best_trial_overall = None, None
-    try:
-        # Find and log the best trial from the entire study.
-        best_trial_overall = study.best_trial
-        logger.info(f"Best Trial Overall: #{best_trial_overall.number}, Value (Val GIoU@0.50): {best_trial_overall.value:.4f}")
-        logger.info(f"  Params: {best_trial_overall.params}")
-        logger.info(f"  User Attrs: {best_trial_overall.user_attrs}")
-        overall_best_model_path = best_trial_overall.user_attrs.get("best_model_path_for_trial")
-        if overall_best_model_path: logger.info(f"  Best Model Path: {overall_best_model_path}")
-        else: logger.warning("  'best_model_path_for_trial' not found in best trial's user_attrs.")
-    except (optuna.exceptions.OptunaError, ValueError): 
-        logger.warning("Could not find a best trial (e.g., all trials failed or were pruned).")
-
-
-    # --- Final Evaluation ---
-    if overall_best_model_path and os.path.exists(overall_best_model_path) and best_trial_overall:
-        logger.info("\n--- Evaluating Overall Best Model on Test Set ---")
-        try:
-            # Infer model input shape from a sample of the test data.
-            temp_loader_for_shape = None
-            if test_dataset and len(test_dataset) > 0:
-                temp_loader_for_shape = DataLoader(test_dataset, batch_size=1, shuffle=False, num_workers=1)
-            elif len(full_dataset) > 0:
-                logger.warning("Test set is empty, using full dataset for shape inference.")
-                temp_loader_for_shape = DataLoader(full_dataset, batch_size=1, shuffle=False, num_workers=1)
-            
-            if not temp_loader_for_shape:
-                raise ValueError("Cannot determine model input shape; datasets are empty.")
-
-            input_channels_test, img_height_test, img_width_test = get_model_input_details(temp_loader_for_shape, device)
-            del temp_loader_for_shape; gc.collect()
-
-            # Create and load the best model for final testing.
-            final_model_for_test = create_model(args.model, input_channels_test, img_height_test, img_width_test, logger, adapted_experts=adapted_experts)
-            final_model_for_test.load_state_dict(torch.load(overall_best_model_path, map_location=device))
-            
-            if torch.cuda.device_count() > 1: final_model_for_test = nn.DataParallel(final_model_for_test)
-            final_model_for_test = final_model_for_test.to(device)
-            final_model_for_test.eval()
-
-            if test_dataset and len(test_dataset) > 0:
-                eval_bs = best_trial_overall.params.get('batch_size', args.fixed_bs or 16)
-                test_loader = DataLoader(test_dataset, batch_size=eval_bs, shuffle=False, num_workers=0, pin_memory=False)
-                logger.info(f"Test loader: {len(test_loader)} batches, BS: {eval_bs}")
-                
-                # Run evaluation on the unseen test set.
-                test_results = evaluate(
-                    final_model_for_test, 0, 0, test_loader, adapted_experts, 
-                    ggcnn_model, grcnn_model, gpnn_model, device, "final_test", args.use_amp
-                )
-                logger.info(f"Final Test Results (Model: {overall_best_model_path}):")
-                logger.info(f"  Loss: {test_results['loss']:.4f}")
-                logger.info(f"  IOU@0.25: {test_results['iou_025']:.4f}, IOU@0.50: {test_results['iou_050']:.4f}")
-                logger.info(f"  GIoU@0.25: {test_results['giou_025']:.4f}, GIoU@0.50: {test_results['giou_050']:.4f}")
-                
-                # Save detailed results to a CSV.
-                eval_results_dir = os.path.join(args.log_base_dir, study_name_prefix, "test_results")
-                os.makedirs(eval_results_dir, exist_ok=True)
-                test_df_path = os.path.join(eval_results_dir, f"test_results_{args.model}_{curr_time}.csv")
-                test_results['detailed_results_df'].to_csv(test_df_path, index=False)
-                logger.info(f"Saved test evaluation DataFrame to {test_df_path}")
-            
-                # Update W&B summary with final results.
-                if wandb.run: 
-                    wandb.run.summary.update({
-                        'overall_best_trial_num': best_trial_overall.number,
-                        'overall_best_trial_value_iou': best_trial_overall.value,
-                        'overall_best_model_path': overall_best_model_path,
-                        'final_test_loss': test_results['loss'],
-                        'final_test_iou_025': test_results['iou_025'],
-                        'final_test_iou_050': test_results['iou_050'],
-                        'final_test_giou_025': test_results['giou_025'],
-                        'final_test_giou_050': test_results['giou_050']
-                    })
-            else:
-                logger.warning("Test dataset is empty. Skipping final test set evaluation.")
-            
-            # Clean up GPU memory.
-            del final_model_for_test
-            if 'test_loader' in locals(): del test_loader
-            gc.collect()
-            if torch.cuda.is_available(): torch.cuda.empty_cache()
-
-        except Exception as e:
-            logger.error(f"Failed to evaluate best model on test set: {e}", exc_info=True)
-            
-        logger.info("\n--- Evaluating Overall Best Model on ENTIRE Full Dataset ---")
-        if full_dataset and len(full_dataset) > 0:
-            try:
-                # Infer input shape from the full dataset.
-                temp_loader_full = DataLoader(full_dataset, batch_size=1, shuffle=False, num_workers=0)
-                input_channels_full, img_height_full, img_width_full = get_model_input_details(temp_loader_full, device)
-                del temp_loader_full; gc.collect()
-
-                # Re-create and load the best model again for safety.
-                model_for_full_eval = create_model(args.model, input_channels_full, img_height_full, img_width_full, logger, adapted_experts=adapted_experts)
-                model_for_full_eval.load_state_dict(torch.load(overall_best_model_path, map_location=device))
-
-                if torch.cuda.device_count() > 1: model_for_full_eval = nn.DataParallel(model_for_full_eval)
-                model_for_full_eval = model_for_full_eval.to(device)
-                model_for_full_eval.eval()
-
-                eval_bs_full = best_trial_overall.params.get('batch_size', args.fixed_bs or 16)
-                full_dataset_loader = DataLoader(full_dataset, batch_size=eval_bs_full, shuffle=False, num_workers=0, pin_memory=False)
-                logger.info(f"Full dataset loader for final evaluation: {len(full_dataset_loader)} batches, BS: {eval_bs_full}")
-
-                # Evaluate performance on all available data.
-                full_dataset_eval_results = evaluate(
-                    model_for_full_eval, 0, 0, full_dataset_loader, adapted_experts,
-                    ggcnn_model, grcnn_model, gpnn_model, device, "final_full_dataset_eval", args.use_amp
-                )
-                logger.info(f"FINAL FULL DATASET Evaluation Results (Model: {overall_best_model_path}):")
-                logger.info(f"  Loss: {full_dataset_eval_results['loss']:.4f}")
-                logger.info(f"  IOU@0.25: {full_dataset_eval_results['iou_025']:.4f}, IOU@0.50: {full_dataset_eval_results['iou_050']:.4f}")
-                logger.info(f"  GIoU@0.25: {full_dataset_eval_results['giou_025']:.4f}, GIoU@0.50: {full_dataset_eval_results['giou_050']:.4f}")
-                full_df_path = os.path.join(eval_results_dir, f"full_dataset_results_{args.model}_{curr_time}.csv")
-                full_dataset_eval_results['detailed_results_df'].to_csv(full_df_path, index=False)
-                logger.info(f"Saved full dataset evaluation DataFrame to {full_df_path}")
-
-                if wandb.run:
-                  wandb.run.summary.update({
-                  'final_full_dataset_loss': full_dataset_eval_results['loss'],
-                  'final_full_dataset_iou_025': full_dataset_eval_results['iou_025'],
-                  'final_full_dataset_iou_050': full_dataset_eval_results['iou_050'],
-                  'final_full_dataset_giou_025': full_dataset_eval_results['giou_025'],
-                  'final_full_dataset_giou_050': full_dataset_eval_results['giou_050'],
-                  })
-                
-                # Clean up GPU memory.
-                del model_for_full_eval, full_dataset_loader
-                gc.collect()
-                if torch.cuda.is_available(): torch.cuda.empty_cache()
-
-            except Exception as e:
-                logger.error(f"Failed to evaluate best model on the full dataset: {e}", exc_info=True)
-        else:
-            logger.warning("Full dataset is empty. Skipping final full dataset evaluation.")
-
+    if overall_best_model_path:
+        run_final_evaluation(
+            overall_best_model_path, test_dataset, args, best_trial_overall.params,
+            adapted_experts, all_loaded_experts, device, "test_set"
+        )
+        run_final_evaluation(
+            overall_best_model_path, full_dataset, args, best_trial_overall.params,
+            adapted_experts, all_loaded_experts, device, "full_dataset"
+        )
     else:
-        logger.warning("Skipping final evaluation: No best model found or the model file is missing.")
+        logger.warning("Skipping final evaluation: No best model found.")
 
     logger.info(f"--- Script Finished at {datetime.now().strftime('%Y%m%d_%H%M%S')} ---")
 
+
 if __name__ == '__main__':
-    sys.path.append('/home/vmullur/en_learning')
     main()

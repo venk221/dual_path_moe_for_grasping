@@ -1,0 +1,103 @@
+{
+  "os": "Linux-5.15.0-139-generic-x86_64-with-glibc2.31",
+  "python": "CPython 3.10.16",
+  "startedAt": "2025-07-21T16:49:09.154555Z",
+  "args": [
+    "--out-dir=/home/vmullur/en_learning_mer/ensemble_learning/out_dirs/cross_attn_ensemble_v1",
+    "--dataset-path=/home/vmullur/ensemble_learning/Ensemble_Learning/dataset_dir",
+    "--model=ImprovedOptimizedEnsemble",
+    "--n-folds",
+    "5",
+    "--n-trials-per-fold",
+    "1"
+  ],
+  "program": "-m train",
+  "git": {
+    "remote": "https://github.com/MER-Lab/ensemble_learning.git",
+    "commit": "919bfbbd08a05aa635269a54278db19d8504fffa"
+  },
+  "email": "venkmullur@gmail.com",
+  "root": "/home/vmullur/en_learning_mer/ensemble_learning/train_main",
+  "host": "gpu-4-15",
+  "executable": "/home/vmullur/anaconda3/envs/ensemble_learning/bin/python3",
+  "cpu_count": 64,
+  "cpu_count_logical": 64,
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "gpu_count": 1,
+  "disk": {
+    "/": {
+      "total": "486551695360",
+      "used": "22493257728"
+    }
+  },
+  "memory": {
+    "total": "540612993024"
+  },
+  "cpu": {
+    "count": 64,
+    "countLogical": 64
+  },
+  "gpu_nvidia": [
+    {
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memoryTotal": "85899345920",
+      "cudaCores": 6912,
+      "architecture": "Ampere"
+    }
+  ],
+  "slurm": {
+    "cluster_name": "slurm",
+    "conf": "/cm/shared/apps/slurm/var/etc/slurm/slurm.conf",
+    "cpu_bind": "quiet,cores",
+    "cpu_bind_list": "",
+    "cpu_bind_type": "cores",
+    "cpu_bind_verbose": "quiet",
+    "cpus_on_node": "16",
+    "distribution": "block",
+    "gpus_on_node": "1",
+    "gtids": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+    "job_account": "bcalli",
+    "job_cpus_per_node": "16",
+    "job_gid": "526860457",
+    "job_id": "1516236",
+    "job_name": "bash",
+    "job_nodelist": "gpu-4-15",
+    "job_num_nodes": "1",
+    "job_partition": "short",
+    "job_qos": "short",
+    "job_uid": "526860457",
+    "job_user": "vmullur",
+    "jobid": "1516236",
+    "launch_node_ipaddr": "10.128.147.129",
+    "localid": "0",
+    "nnodes": "1",
+    "nodeid": "0",
+    "nodelist": "gpu-4-15",
+    "nprocs": "16",
+    "ntasks": "16",
+    "prio_process": "0",
+    "procid": "0",
+    "pty_port": "40459",
+    "pty_win_col": "192",
+    "pty_win_row": "14",
+    "srun_comm_host": "10.128.147.129",
+    "srun_comm_port": "45943",
+    "step_gpus": "3",
+    "step_id": "0",
+    "step_launcher_port": "45943",
+    "step_nodelist": "gpu-4-15",
+    "step_num_nodes": "1",
+    "step_num_tasks": "16",
+    "step_tasks_per_node": "16",
+    "stepid": "0",
+    "submit_dir": "/home/vmullur/en_learning_mer/ensemble_learning",
+    "submit_host": "login-01",
+    "task_pid": "556027",
+    "tasks_per_node": "16",
+    "topology_addr": "gpu-4-15",
+    "topology_addr_pattern": "node",
+    "umask": "0002",
+    "working_cluster": "slurm:turing-head:6817:9472:109"
+  },
+  "cudaVersion": "12.7"
+}
