@@ -166,3 +166,4 @@ The output of each expert is after evaluation is placed in the `out_dir` in the 
 After completing the steps you can easily run the `run_full_pipeline` to run the evaluation diversity and training at the same time, just before running the script make sure that you have checked the config file and that the file has access to the directories. Running the script is simple: `python3 run_full_pipeline.py --expert_names {EXPERTS} --output_dir {RESULT_DIR}`; example: `python3 run_full_pipeline.py  --expert_names ''GGCNND_Cornell','GPNN_Cornell','GPNN_Jacquard'' --output_dir ./run_full`# ensemble_learning
 # ensemble_learning
 # ensemble_learning
+# dual_path_moe
