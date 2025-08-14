@@ -29,3 +29,4 @@ venv_*/
 *.ini
 *.yaml
 *.log
+ori_giou/
